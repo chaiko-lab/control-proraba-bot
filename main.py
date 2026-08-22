@@ -5,8 +5,11 @@ import sqlite3
 from datetime import datetime
 
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.filters import Command, CommandStart
-from aiogram.types import Message
+from aiogram.filters import CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
 from aiogram.utils.keyboard import ReplyKeyboardBuilder
 
 logging.basicConfig(level=logging.INFO)
@@ -15,6 +18,26 @@ TOKEN = os.getenv("BOT_TOKEN")
 DB_PATH = os.getenv("DB_PATH", "construction_bot.db")
 
 router = Router()
+
+CATEGORIES = [
+    "🧱 Материалы",
+    "👷 Работа / бригада",
+    "🚚 Доставка",
+    "🛠 Инструмент и аренда",
+    "📄 Документы и услуги",
+    "🧾 Прочее",
+]
+
+
+class AddExpense(StatesGroup):
+    choosing_object = State()
+    entering_amount = State()
+    choosing_category = State()
+    entering_note = State()
+
+
+class AddObject(StatesGroup):
+    entering_data = State()
 
 
 def get_connection():
@@ -55,6 +78,13 @@ def main_keyboard():
     return builder.as_markup(resize_keyboard=True)
 
 
+def cancel_keyboard():
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="⬅️ Отмена")]],
+        resize_keyboard=True
+    )
+
+
 def user_objects(user_id: int):
     with get_connection() as conn:
         return conn.execute(
@@ -63,28 +93,85 @@ def user_objects(user_id: int):
         ).fetchall()
 
 
+def objects_keyboard(objects):
+    buttons = [[KeyboardButton(text=f"🏗 {name}")] for _, name, _ in objects]
+    buttons.append([KeyboardButton(text="⬅️ Отмена")])
+    return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
+
+
+def categories_keyboard():
+    buttons = [[KeyboardButton(text=category)] for category in CATEGORIES]
+    buttons.append([KeyboardButton(text="⬅️ Отмена")])
+    return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
+
+
 @router.message(CommandStart())
-async def start(message: Message):
+async def start(message: Message, state: FSMContext):
+    await state.clear()
+
     await message.answer(
         "Привет! Я «Контроль прораба».\n\n"
-        "Помогу вести объекты, расходы и быстро видеть прибыль.\n"
-        "Начни с добавления первого объекта.",
+        "Помогу вести объекты, расходы и быстро видеть прибыль.",
         reply_markup=main_keyboard()
     )
 
 
-@router.message(F.text == "➕ Новый объект")
-async def new_object_help(message: Message):
+@router.message(F.text == "⬅️ Отмена")
+async def cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Действие отменено.", reply_markup=main_keyboard())
+
+
+@router.message(F.text == "➕ Новый объект", StateFilter(None))
+async def new_object(message: Message, state: FSMContext):
+    await state.set_state(AddObject.entering_data)
+
     await message.answer(
-        "Отправь объект одной строкой в формате:\n\n"
+        "Отправь данные объекта в формате:\n\n"
         "<code>Название объекта | Сумма договора</code>\n\n"
         "Пример:\n"
         "<code>Квартира на Петроградке | 1850000</code>",
-        parse_mode="HTML"
+        parse_mode="HTML",
+        reply_markup=cancel_keyboard()
     )
 
 
-@router.message(F.text == "📂 Мои объекты")
+@router.message(AddObject.entering_data)
+async def save_object(message: Message, state: FSMContext):
+    try:
+        parts = [part.strip() for part in message.text.split("|")]
+
+        if len(parts) != 2:
+            await message.answer(
+                "Неверный формат.\n\n"
+                "Используй: <code>Название объекта | Сумма договора</code>",
+                parse_mode="HTML"
+            )
+            return
+
+        name, contract_amount = parts
+        contract_amount = float(contract_amount.replace(" ", "").replace(",", "."))
+
+        with get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO objects (user_id, name, contract_amount, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (message.from_user.id, name, contract_amount, datetime.now().isoformat())
+            )
+
+        await state.clear()
+        await message.answer(
+            f"✅ Объект «{name}» добавлен.",
+            reply_markup=main_keyboard()
+        )
+
+    except ValueError:
+        await message.answer("Сумма договора должна быть числом.")
+
+
+@router.message(F.text == "📂 Мои объекты", StateFilter(None))
 async def objects_list(message: Message):
     objects = user_objects(message.from_user.id)
 
@@ -93,33 +180,132 @@ async def objects_list(message: Message):
         return
 
     text = "📂 <b>Мои объекты</b>\n\n"
-    for object_id, name, contract_amount in objects:
-        text += f"#{object_id} — {name}\nДоговор: {contract_amount:,.0f} ₽\n\n"
+
+    for _, name, contract_amount in objects:
+        text += f"🏗 <b>{name}</b>\nДоговор: {contract_amount:,.0f} ₽\n\n"
 
     await message.answer(text, parse_mode="HTML")
 
 
-@router.message(F.text == "💸 Добавить расход")
-async def expense_help(message: Message):
+@router.message(F.text == "💸 Добавить расход", StateFilter(None))
+async def add_expense(message: Message, state: FSMContext):
     objects = user_objects(message.from_user.id)
 
     if not objects:
         await message.answer("Сначала добавь хотя бы один объект.")
         return
 
-    objects_text = "\n".join([f"#{item[0]} — {item[1]}" for item in objects])
+    await state.set_state(AddExpense.choosing_object)
 
     await message.answer(
-        f"Выбери ID объекта:\n{objects_text}\n\n"
-        "Затем отправь расход одной строкой:\n\n"
-        "<code>ID объекта | Сумма | Категория | Комментарий</code>\n\n"
-        "Пример:\n"
-        "<code>1 | 48500 | Материалы | Плиточный клей и затирка</code>",
-        parse_mode="HTML"
+        "Шаг 1 из 4. Выбери объект:",
+        reply_markup=objects_keyboard(objects)
     )
 
 
-@router.message(F.text == "📊 Отчёт")
+@router.message(AddExpense.choosing_object)
+async def expense_object_selected(message: Message, state: FSMContext):
+    if not message.text.startswith("🏗 "):
+        await message.answer("Выбери объект кнопкой или нажми «⬅️ Отмена».")
+        return
+
+    object_name = message.text.replace("🏗 ", "", 1).strip()
+    objects = user_objects(message.from_user.id)
+    selected = next((item for item in objects if item[1] == object_name), None)
+
+    if not selected:
+        await message.answer("Такой объект не найден. Выбери объект из списка.")
+        return
+
+    await state.update_data(object_id=selected[0], object_name=selected[1])
+    await state.set_state(AddExpense.entering_amount)
+
+    await message.answer(
+        f"Шаг 2 из 4. Объект: <b>{selected[1]}</b>\n\n"
+        "Напиши сумму расхода, например:\n"
+        "<code>48500</code>",
+        parse_mode="HTML",
+        reply_markup=cancel_keyboard()
+    )
+
+
+@router.message(AddExpense.entering_amount)
+async def expense_amount_entered(message: Message, state: FSMContext):
+    try:
+        amount = float(message.text.replace(" ", "").replace(",", "."))
+
+        if amount <= 0:
+            raise ValueError
+
+        await state.update_data(amount=amount)
+        await state.set_state(AddExpense.choosing_category)
+
+        await message.answer(
+            "Шаг 3 из 4. Выбери вид расхода:",
+            reply_markup=categories_keyboard()
+        )
+
+    except ValueError:
+        await message.answer("Введи сумму числом, например: <code>48500</code>", parse_mode="HTML")
+
+
+@router.message(AddExpense.choosing_category)
+async def expense_category_selected(message: Message, state: FSMContext):
+    if message.text not in CATEGORIES:
+        await message.answer("Выбери вид расхода кнопкой или нажми «⬅️ Отмена».")
+        return
+
+    await state.update_data(category=message.text)
+    await state.set_state(AddExpense.entering_note)
+
+    await message.answer(
+        f"Шаг 4 из 4. Категория: <b>{message.text}</b>\n\n"
+        "Напиши, на что потратил деньги.\n"
+        "Пример: <code>Плиточный клей, затирка и крестики</code>",
+        parse_mode="HTML",
+        reply_markup=cancel_keyboard()
+    )
+
+
+@router.message(AddExpense.entering_note)
+async def expense_note_entered(message: Message, state: FSMContext):
+    note = message.text.strip()
+
+    if len(note) < 2:
+        await message.answer("Напиши короткое описание траты.")
+        return
+
+    data = await state.get_data()
+
+    with get_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO expenses (object_id, amount, category, note, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                data["object_id"],
+                data["amount"],
+                data["category"],
+                note,
+                datetime.now().isoformat()
+            )
+        )
+
+    await state.clear()
+
+    await message.answer(
+        "✅ <b>Расход добавлен</b>\n\n"
+        f"🏗 Объект: {data['object_name']}\n"
+        f"💰 Сумма: {data['amount']:,.0f} ₽\n"
+        f"📌 Категория: {data['category']}\n"
+        f"📝 На что: {note}",
+        parse_mode="HTML",
+        reply_markup=main_keyboard()
+    )
+
+
+@router.message(F.text == "📊 Отчёт", StateFilter(None))
 async def report(message: Message):
     objects = user_objects(message.from_user.id)
 
@@ -148,72 +334,12 @@ async def report(message: Message):
     await message.answer(text, parse_mode="HTML")
 
 
-@router.message(F.text)
-async def process_input(message: Message):
-    text = message.text.strip()
-
-    if "|" not in text:
-        await message.answer("Используй кнопки меню или отправь данные в формате с символом |.")
-        return
-
-    parts = [part.strip() for part in text.split("|")]
-
-    try:
-        if len(parts) == 2:
-            name, contract_amount = parts
-            contract_amount = float(contract_amount.replace(" ", "").replace(",", "."))
-
-            with get_connection() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO objects (user_id, name, contract_amount, created_at)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    (message.from_user.id, name, contract_amount, datetime.now().isoformat())
-                )
-
-            await message.answer(f"✅ Объект «{name}» добавлен.", reply_markup=main_keyboard())
-            return
-
-        if len(parts) == 4:
-            object_id, amount, category, note = parts
-            object_id = int(object_id)
-            amount = float(amount.replace(" ", "").replace(",", "."))
-
-            with get_connection() as conn:
-                object_exists = conn.execute(
-                    "SELECT id FROM objects WHERE id = ? AND user_id = ?",
-                    (object_id, message.from_user.id)
-                ).fetchone()
-
-                if not object_exists:
-                    await message.answer("Объект с таким ID не найден.")
-                    return
-
-                conn.execute(
-                    """
-                    INSERT INTO expenses (object_id, amount, category, note, created_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (object_id, amount, category, note, datetime.now().isoformat())
-                )
-
-            await message.answer(
-                f"✅ Расход {amount:,.0f} ₽ добавлен в объект #{object_id}.\n"
-                f"Категория: {category}",
-                reply_markup=main_keyboard()
-            )
-            return
-
-        await message.answer(
-            "Не понял формат.\n\n"
-            "Объект: <code>Название | Сумма договора</code>\n"
-            "Расход: <code>ID | Сумма | Категория | Комментарий</code>",
-            parse_mode="HTML"
-        )
-
-    except ValueError:
-        await message.answer("Проверь сумму и ID объекта: они должны быть числами.")
+@router.message()
+async def fallback(message: Message):
+    await message.answer(
+        "Используй кнопки меню или нажми /start, чтобы начать заново.",
+        reply_markup=main_keyboard()
+    )
 
 
 async def main():
@@ -222,7 +348,7 @@ async def main():
 
     init_db()
     bot = Bot(token=TOKEN)
-    dp = Dispatcher()
+    dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
 
     await bot.delete_webhook(drop_pending_updates=True)
