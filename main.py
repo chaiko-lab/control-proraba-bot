@@ -37,7 +37,8 @@ class AddExpense(StatesGroup):
 
 
 class AddObject(StatesGroup):
-    entering_data = State()
+    entering_name = State()
+    entering_contract_amount = State()
 
 
 def get_connection():
@@ -124,33 +125,46 @@ async def cancel(message: Message, state: FSMContext):
 
 @router.message(F.text == "➕ Новый объект", StateFilter(None))
 async def new_object(message: Message, state: FSMContext):
-    await state.set_state(AddObject.entering_data)
+    await state.set_state(AddObject.entering_name)
 
     await message.answer(
-        "Отправь данные объекта в формате:\n\n"
-        "<code>Название объекта | Сумма договора</code>\n\n"
-        "Пример:\n"
-        "<code>Квартира на Петроградке | 1850000</code>",
+        "Шаг 1 из 2. Напиши название объекта.\n\n"
+        "Пример: <code>Квартира на Петроградке</code>",
         parse_mode="HTML",
         reply_markup=cancel_keyboard()
     )
 
 
-@router.message(AddObject.entering_data)
-async def save_object(message: Message, state: FSMContext):
+@router.message(AddObject.entering_name)
+async def object_name_entered(message: Message, state: FSMContext):
+    name = message.text.strip()
+
+    if len(name) < 2:
+        await message.answer("Название слишком короткое. Напиши название объекта ещё раз.")
+        return
+
+    await state.update_data(name=name)
+    await state.set_state(AddObject.entering_contract_amount)
+
+    await message.answer(
+        f"Шаг 2 из 2. Объект: <b>{name}</b>\n\n"
+        "Напиши сумму договора или сметы.\n"
+        "Пример: <code>1850000</code>",
+        parse_mode="HTML",
+        reply_markup=cancel_keyboard()
+    )
+
+
+@router.message(AddObject.entering_contract_amount)
+async def object_contract_amount_entered(message: Message, state: FSMContext):
     try:
-        parts = [part.strip() for part in message.text.split("|")]
+        contract_amount = float(message.text.replace(" ", "").replace(",", "."))
 
-        if len(parts) != 2:
-            await message.answer(
-                "Неверный формат.\n\n"
-                "Используй: <code>Название объекта | Сумма договора</code>",
-                parse_mode="HTML"
-            )
-            return
+        if contract_amount <= 0:
+            raise ValueError
 
-        name, contract_amount = parts
-        contract_amount = float(contract_amount.replace(" ", "").replace(",", "."))
+        data = await state.get_data()
+        name = data["name"]
 
         with get_connection() as conn:
             conn.execute(
@@ -158,17 +172,29 @@ async def save_object(message: Message, state: FSMContext):
                 INSERT INTO objects (user_id, name, contract_amount, created_at)
                 VALUES (?, ?, ?, ?)
                 """,
-                (message.from_user.id, name, contract_amount, datetime.now().isoformat())
+                (
+                    message.from_user.id,
+                    name,
+                    contract_amount,
+                    datetime.now().isoformat()
+                )
             )
 
         await state.clear()
+
         await message.answer(
-            f"✅ Объект «{name}» добавлен.",
+            "✅ <b>Объект добавлен</b>\n\n"
+            f"🏗 Название: {name}\n"
+            f"💰 Договор / смета: {contract_amount:,.0f} ₽",
+            parse_mode="HTML",
             reply_markup=main_keyboard()
         )
 
     except ValueError:
-        await message.answer("Сумма договора должна быть числом.")
+        await message.answer(
+            "Введи сумму числом, например: <code>1850000</code>",
+            parse_mode="HTML"
+        )
 
 
 @router.message(F.text == "📂 Мои объекты", StateFilter(None))
