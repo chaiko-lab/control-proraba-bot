@@ -53,6 +53,7 @@ class AddObject(StatesGroup):
     entering_name = State()
     entering_contract_amount = State()
     choosing_materials = State()
+    entering_markup = State()
     choosing_extra_fields = State()
     entering_advance = State()
     entering_start_date = State()
@@ -66,6 +67,7 @@ class EditObject(StatesGroup):
     entering_value = State()
     choosing_status = State()
     choosing_materials = State()
+    entering_markup = State()
 
 
 def get_connection():
@@ -81,6 +83,7 @@ def init_db():
                 name TEXT NOT NULL,
                 contract_amount REAL NOT NULL DEFAULT 0,
                 materials_included INTEGER NOT NULL DEFAULT 1,
+                materials_markup_percent REAL NOT NULL DEFAULT 0,
                 advance_amount REAL NOT NULL DEFAULT 0,
                 start_date TEXT,
                 deadline TEXT,
@@ -103,6 +106,7 @@ def init_db():
         columns = {row[1] for row in conn.execute("PRAGMA table_info(objects)").fetchall()}
         migrations = {
             "materials_included": "ALTER TABLE objects ADD COLUMN materials_included INTEGER NOT NULL DEFAULT 1",
+            "materials_markup_percent": "ALTER TABLE objects ADD COLUMN materials_markup_percent REAL NOT NULL DEFAULT 0",
             "advance_amount": "ALTER TABLE objects ADD COLUMN advance_amount REAL NOT NULL DEFAULT 0",
             "start_date": "ALTER TABLE objects ADD COLUMN start_date TEXT",
             "deadline": "ALTER TABLE objects ADD COLUMN deadline TEXT",
@@ -146,7 +150,8 @@ def user_objects(user_id: int):
         return conn.execute(
             """
             SELECT id, name, contract_amount, materials_included,
-                   advance_amount, start_date, deadline, status
+                   materials_markup_percent, advance_amount, start_date,
+                   deadline, status
             FROM objects
             WHERE user_id = ?
             ORDER BY id DESC
@@ -195,6 +200,7 @@ def object_fields_keyboard():
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="📦 Изменить учёт материалов")],
+            [KeyboardButton(text="📈 Изменить наценку на материалы")],
             [KeyboardButton(text="💵 Изменить аванс")],
             [KeyboardButton(text="📅 Изменить дату старта")],
             [KeyboardButton(text="⏰ Изменить дедлайн")],
@@ -214,6 +220,13 @@ def parse_amount(value: str, allow_zero: bool = False) -> float:
     raise ValueError
 
 
+def parse_percent(value: str) -> float:
+    percent = float(value.replace(" ", "").replace(",", ".").replace("%", ""))
+    if 0 <= percent <= 100:
+        return percent
+    raise ValueError
+
+
 def valid_date(value: str) -> bool:
     try:
         datetime.strptime(value, "%d.%m.%Y")
@@ -228,6 +241,12 @@ def format_optional(value):
 
 def materials_text(materials_included: int) -> str:
     return "включены в договор" if materials_included else "оплачиваются отдельно"
+
+
+def materials_markup_text(materials_included: int, markup_percent: float) -> str:
+    if materials_included:
+        return "включены в договор"
+    return f"отдельно, наценка {markup_percent:g}%"
 
 
 @router.message(CommandStart())
@@ -286,7 +305,7 @@ async def object_contract_amount_entered(message: Message, state: FSMContext):
     await state.set_state(AddObject.choosing_materials)
     await message.answer(
         "Входят ли материалы в указанную сумму договора / сметы?\n\n"
-        "Если материалы оплачиваются отдельно, бот будет учитывать их отдельным потоком.",
+        "Если материалы оплачиваются отдельно, бот будет считать их по фактической стоимости плюс наценка.",
         reply_markup=materials_keyboard()
     )
 
@@ -299,10 +318,41 @@ async def materials_choice(message: Message, state: FSMContext):
 
     included = message.text == MATERIALS_OPTIONS[0]
     await state.update_data(materials_included=1 if included else 0)
+
+    if included:
+        await state.update_data(materials_markup_percent=0)
+        await state.set_state(AddObject.choosing_extra_fields)
+        await message.answer(
+            "Материалы включены в договор.\n\n"
+            "Хочешь заполнить дополнительные поля?",
+            reply_markup=extra_fields_keyboard()
+        )
+        return
+
+    await state.set_state(AddObject.entering_markup)
+    await message.answer(
+        "Укажи наценку на материалы в процентах.\n\n"
+        "Например, введи <code>15</code> для наценки 15%.\n"
+        "Если наценки нет, введи <code>0</code>.",
+        parse_mode="HTML",
+        reply_markup=cancel_keyboard()
+    )
+
+
+@router.message(AddObject.entering_markup)
+async def object_markup_entered(message: Message, state: FSMContext):
+    try:
+        markup = parse_percent(message.text)
+    except ValueError:
+        await message.answer("Введи процент от 0 до 100, например <code>15</code>.", parse_mode="HTML")
+        return
+
+    await state.update_data(materials_markup_percent=markup)
     await state.set_state(AddObject.choosing_extra_fields)
     await message.answer(
-        "Основные данные готовы. Хочешь заполнить дополнительные поля?\n\n"
-        "Можно указать полученный аванс, даты и статус. Каждый шаг можно пропустить.",
+        f"Наценка на материалы: <b>{markup:g}%</b>.\n\n"
+        "Хочешь заполнить дополнительные поля?",
+        parse_mode="HTML",
         reply_markup=extra_fields_keyboard()
     )
 
@@ -396,6 +446,7 @@ async def save_new_object(message: Message, state: FSMContext):
     name = data["name"]
     contract_amount = data["contract_amount"]
     materials_included = data.get("materials_included", 1)
+    markup_percent = data.get("materials_markup_percent", 0)
     advance_amount = data.get("advance_amount", 0)
     start_date = data.get("start_date")
     deadline = data.get("deadline")
@@ -405,14 +456,16 @@ async def save_new_object(message: Message, state: FSMContext):
         conn.execute(
             """
             INSERT INTO objects
-            (user_id, name, contract_amount, materials_included, advance_amount, start_date, deadline, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (user_id, name, contract_amount, materials_included, materials_markup_percent,
+             advance_amount, start_date, deadline, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 message.from_user.id,
                 name,
                 contract_amount,
                 materials_included,
+                markup_percent,
                 advance_amount,
                 start_date,
                 deadline,
@@ -426,7 +479,7 @@ async def save_new_object(message: Message, state: FSMContext):
         "✅ <b>Объект добавлен</b>\n\n"
         f"🏗 Название: {name}\n"
         f"💰 Договор / смета: {contract_amount:,.0f} ₽\n"
-        f"📦 Материалы: {materials_text(materials_included)}\n"
+        f"📦 Материалы: {materials_markup_text(materials_included, markup_percent)}\n"
         f"💵 Полученный аванс: {advance_amount:,.0f} ₽\n"
         f"📅 Старт: {format_optional(start_date)}\n"
         f"⏰ Дедлайн: {format_optional(deadline)}\n"
@@ -445,11 +498,11 @@ async def objects_list(message: Message):
 
     text = "📂 <b>Мои объекты</b>\n\n"
     for item in objects:
-        object_id, name, contract_amount, materials_included, advance, start_date, deadline, status = item
+        object_id, name, contract_amount, materials_included, markup_percent, advance, start_date, deadline, status = item
         text += (
             f"🏗 <b>{name}</b>\n"
             f"💰 Договор: {contract_amount:,.0f} ₽\n"
-            f"📦 Материалы: {materials_text(materials_included)}\n"
+            f"📦 Материалы: {materials_markup_text(materials_included, markup_percent)}\n"
             f"💵 Аванс: {advance:,.0f} ₽\n"
             f"📅 Старт: {format_optional(start_date)}\n"
             f"⏰ Дедлайн: {format_optional(deadline)}\n"
@@ -483,7 +536,7 @@ async def expense_object_selected(message: Message, state: FSMContext):
     await state.update_data(object_id=selected[0], object_name=selected[1])
     await state.set_state(AddExpense.entering_amount)
     await message.answer(
-        f"Объект: <b>{selected[1]}</b>\n\nНапиши сумму расхода, например <code>48500</code>.",
+        f"Объект: <b>{selected[1]}</b>\n\nНапиши фактическую сумму расхода, например <code>48500</code>.",
         parse_mode="HTML",
         reply_markup=cancel_keyboard()
     )
@@ -537,7 +590,7 @@ async def expense_note_entered(message: Message, state: FSMContext):
     await message.answer(
         "✅ <b>Расход добавлен</b>\n\n"
         f"🏗 Объект: {data['object_name']}\n"
-        f"💰 Сумма: {data['amount']:,.0f} ₽\n"
+        f"💰 Фактическая сумма: {data['amount']:,.0f} ₽\n"
         f"📌 Категория: {data['category']}\n"
         f"📝 На что: {note}",
         parse_mode="HTML",
@@ -555,7 +608,7 @@ async def report(message: Message):
     text = "📊 <b>Отчёт по объектам</b>\n\n"
     with get_connection() as conn:
         for item in objects:
-            object_id, name, contract_amount, materials_included, advance, start_date, deadline, status = item
+            object_id, name, contract_amount, materials_included, markup_percent, advance, start_date, deadline, status = item
             expense_sum = conn.execute(
                 "SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE object_id = ?",
                 (object_id,)
@@ -564,18 +617,26 @@ async def report(message: Message):
                 "SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE object_id = ? AND category = ?",
                 (object_id, "🧱 Материалы")
             ).fetchone()[0]
-            forecast_profit = contract_amount - expense_sum
-            remaining_payment = contract_amount - advance
+            material_markup = material_sum * markup_percent / 100
+            materials_billable = material_sum + material_markup if not materials_included else 0
+            materials_margin = material_markup if not materials_included else 0
+            contract_remaining = contract_amount - advance
+            contract_expenses = expense_sum - material_sum if not materials_included else expense_sum
+            forecast_profit = contract_amount - contract_expenses
+
             text += (
                 f"<b>{name}</b>\n"
                 f"📌 {status}\n"
-                f"📦 Материалы: {materials_text(materials_included)}\n"
                 f"💰 Договор: {contract_amount:,.0f} ₽\n"
                 f"💵 Аванс: {advance:,.0f} ₽\n"
-                f"💳 Осталось получить по договору: {remaining_payment:,.0f} ₽\n"
-                f"🧱 Материалы учтены: {material_sum:,.0f} ₽\n"
-                f"📉 Общие расходы: {expense_sum:,.0f} ₽\n"
-                f"📈 Остаток по договору/сметной части: {forecast_profit:,.0f} ₽\n\n"
+                f"💳 Осталось получить по договору: {contract_remaining:,.0f} ₽\n"
+                f"📦 Материалы: {materials_text(materials_included)}\n"
+                f"🧱 Фактические материалы: {material_sum:,.0f} ₽\n"
+                f"📈 Наценка: {markup_percent:g}% ({material_markup:,.0f} ₽)\n"
+                f"🧾 Клиенту за материалы: {materials_billable:,.0f} ₽\n"
+                f"📉 Расходы в договорной части: {contract_expenses:,.0f} ₽\n"
+                f"💼 Маржа на материалах: {materials_margin:,.0f} ₽\n"
+                f"📊 Остаток по договорной части: {forecast_profit:,.0f} ₽\n\n"
             )
     await message.answer(text, parse_mode="HTML")
 
@@ -620,6 +681,14 @@ async def edit_field_selected(message: Message, state: FSMContext):
         await state.set_state(EditObject.choosing_materials)
         await message.answer("Выбери новый вариант учёта материалов:", reply_markup=materials_keyboard())
         return
+    if message.text == "📈 Изменить наценку на материалы":
+        await state.set_state(EditObject.entering_markup)
+        await message.answer(
+            "Введи новую наценку на материалы в процентах.\n"
+            "Можно указать 0.",
+            reply_markup=cancel_keyboard()
+        )
+        return
     if message.text == "📌 Изменить статус":
         await state.set_state(EditObject.choosing_status)
         await message.answer("Выбери новый статус:", reply_markup=status_keyboard())
@@ -662,6 +731,23 @@ async def edit_status_selected(message: Message, state: FSMContext):
         )
     await state.clear()
     await message.answer("✅ Статус обновлён.", reply_markup=main_keyboard())
+
+
+@router.message(EditObject.entering_markup)
+async def edit_markup_entered(message: Message, state: FSMContext):
+    try:
+        markup = parse_percent(message.text)
+    except ValueError:
+        await message.answer("Введи процент от 0 до 100, например 15 или 0.")
+        return
+    data = await state.get_data()
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE objects SET materials_markup_percent = ? WHERE id = ? AND user_id = ?",
+            (markup, data["object_id"], message.from_user.id)
+        )
+    await state.clear()
+    await message.answer("✅ Наценка на материалы обновлена.", reply_markup=main_keyboard())
 
 
 @router.message(EditObject.entering_value)
