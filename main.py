@@ -968,11 +968,24 @@ async def member_toggle(callback: CallbackQuery, bot: Bot):
         foremen = await conn.fetch("SELECT telegram_id, name FROM company_members WHERE company_id = $1 AND role = $2", object_row["company_id"], ROLE_FOREMAN)
         assigned = await conn.fetch("SELECT telegram_id FROM object_members WHERE object_id = $1", object_id)
     try:
-        await bot.send_message(
-            telegram_id,
-            ("✅ <b>Тебя назначили на объект</b>\n\n" if added else "❌ <b>Тебя отключили от объекта</b>\n\n")
-            f"🏗 {object_row['name']}\n🏢 {company_row['name']}", parse_mode="HTML"
-        )
+        if added:
+    notification_text = (
+        "✅ <b>Тебя назначили на объект</b>\n\n"
+        f"🏗 {object_row['name']}\n"
+        f"🏢 {company_row['name']}"
+    )
+else:
+    notification_text = (
+        "❌ <b>Тебя отключили от объекта</b>\n\n"
+        f"🏗 {object_row['name']}\n"
+        f"🏢 {company_row['name']}"
+    )
+
+await bot.send_message(
+    telegram_id,
+    notification_text,
+    parse_mode="HTML"
+)
     except Exception:
         pass
     assigned_ids = {row["telegram_id"] for row in assigned}
