@@ -1208,33 +1208,83 @@ async def media_object_selected(message: Message, state: FSMContext):
 
 
 @router.message(AddMedia.entering_caption)
+@router.message(AddMedia.entering_caption)
 async def media_caption_entered(message: Message, state: FSMContext):
     caption = message.text.strip()
+
     if caption == "-":
         caption = None
+
     data = await state.get_data()
     items = pending_media_albums.pop(message.from_user.id, None)
+
+    if not data.get("object_id"):
+        await state.clear()
+        await message.answer(
+            "Не выбран объект. Отправь фото или видео заново.",
+            reply_markup=main_menu_foreman()
+        )
+        return
+
     if not items:
         await state.clear()
-        await message.answer("Не нашёл загруженный альбом. Отправь фото/видео заново.")
+        await message.answer(
+            "Не нашёл загруженное фото или альбом. "
+            "Отправь его заново.",
+            reply_markup=main_menu_foreman()
+        )
         return
-    async with db_pool.acquire() as conn:
-        group_id = await conn.fetchval(
-            "INSERT INTO media_groups (object_id, uploaded_by, caption) VALUES ($1, $2, $3) RETURNING id",
-            data["object_id"], message.from_user.id, caption
-        )
-        await conn.executemany(
-            "INSERT INTO media (group_id, telegram_file_id, media_type) VALUES ($1, $2, $3)",
-            [(group_id, item["file_id"], item["media_type"]) for item in items]
-        )
-    await state.clear()
-    company_id = await get_active_company(message)
-    membership = await get_membership(message.from_user.id, company_id)
-    await message.answer(
-        f"✅ Сохранено в объект «{data['object_name']}» как одна публикация ({len(items)} файлов).",
-        reply_markup=main_keyboard_for_role(membership["role"])
-    )
 
+    try:
+        async with db_pool.acquire() as conn:
+            group_id = await conn.fetchval(
+                """
+                INSERT INTO media_groups
+                    (object_id, uploaded_by, caption)
+                VALUES ($1, $2, $3)
+                RETURNING id
+                """,
+                data["object_id"],
+                message.from_user.id,
+                caption
+            )
+
+            for item in items:
+                await conn.execute(
+                    """
+                    INSERT INTO media
+                        (group_id, telegram_file_id, media_type)
+                    VALUES ($1, $2, $3)
+                    """,
+                    group_id,
+                    item["file_id"],
+                    item["media_type"]
+                )
+
+        await state.clear()
+
+        company_id = await get_active_company(message)
+        membership = await get_membership(
+            message.from_user.id,
+            company_id
+        )
+
+        await message.answer(
+            f"✅ Сохранено в объект «{data['object_name']}».\n"
+            f"📸 Файлов: {len(items)}",
+            reply_markup=main_keyboard_for_role(membership["role"])
+        )
+
+    except Exception:
+        logging.exception("Ошибка сохранения медиа")
+
+        await state.clear()
+
+        await message.answer(
+            "Произошла ошибка при сохранении фото. "
+            "Попробуй отправить его ещё раз.",
+            reply_markup=main_menu_foreman()
+        )
 
 @router.message(F.text == "🖼 Медиа объекта", StateFilter(None))
 async def view_media_start(message: Message, state: FSMContext):
