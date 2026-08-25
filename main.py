@@ -31,7 +31,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 
 router = Router()
 db_pool: asyncpg.Pool | None = None
-bot_instance: Bot | None = None
+bot: Bot | None = None
 
 ROLE_OWNER = "owner"
 ROLE_FOREMAN = "foreman"
@@ -60,62 +60,65 @@ MATERIALS_OPTIONS = [
 
 active_company: dict[int, int] = {}
 report_selection: dict[int, set[int]] = {}
-media_album_buffers: dict[tuple[int, str], list[dict]] = defaultdict(list)
-media_album_tasks: dict[tuple[int, str], asyncio.Task] = {}
-pending_media_albums: dict[int, list[dict]] = {}
+
+# Telegram sends an album as several updates with the same media_group_id.
+album_buffers: dict[tuple[int, str], list[dict]] = defaultdict(list)
+album_tasks: dict[tuple[int, str], asyncio.Task] = {}
+pending_media: dict[int, list[dict]] = {}
 
 
 class CreateCompany(StatesGroup):
-    entering_name = State()
-
-
-class AddExpense(StatesGroup):
-    choosing_object = State()
-    entering_amount = State()
-    choosing_category = State()
-    entering_note = State()
+    name = State()
 
 
 class AddObject(StatesGroup):
-    entering_name = State()
-    entering_contract_amount = State()
-    choosing_materials = State()
-    entering_markup = State()
-    choosing_extra_fields = State()
-    entering_advance = State()
-    entering_start_date = State()
-    entering_deadline = State()
-    choosing_status = State()
+    name = State()
+    contract_amount = State()
+    materials = State()
+    markup = State()
+    extra_fields = State()
+    advance = State()
+    start_date = State()
+    deadline = State()
+    status = State()
+
+
+class AddExpense(StatesGroup):
+    object_id = State()
+    amount = State()
+    category = State()
+    note = State()
 
 
 class EditObject(StatesGroup):
-    choosing_object = State()
-    choosing_field = State()
-    entering_value = State()
-    choosing_status = State()
-    choosing_materials = State()
-    entering_markup = State()
+    object_id = State()
+    field = State()
+    value = State()
+    materials = State()
+    markup = State()
+    status = State()
 
 
 class AddMedia(StatesGroup):
-    choosing_object = State()
-    entering_caption = State()
+    object_id = State()
+    caption = State()
 
 
 class ViewMedia(StatesGroup):
-    choosing_object = State()
+    object_id = State()
 
 
 async def init_db():
     global db_pool
     db_pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
+
     async with db_pool.acquire() as conn:
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS companies (
                 id SERIAL PRIMARY KEY,
                 name TEXT NOT NULL,
                 owner_telegram_id BIGINT NOT NULL,
-                invite_code TEXT UNIQUE,
+                invite_code TEXT UNIQUE NOT NULL,
                 created_at TIMESTAMP NOT NULL DEFAULT NOW()
             )
         """)
@@ -189,70 +192,77 @@ async def init_db():
         """)
 
 
-def main_menu_owner():
+def owner_menu():
     builder = ReplyKeyboardBuilder()
-    for text in [
+    for text in (
         "➕ Новый объект", "📂 Мои объекты", "💸 Добавить расход", "📊 Отчёт",
         "🖼 Медиа объекта", "⚙️ Настроить объект", "👥 Пригласить прораба", "🏢 Мои компании"
-    ]:
+    ):
         builder.button(text=text)
     builder.adjust(2)
     return builder.as_markup(resize_keyboard=True)
 
 
-def main_menu_foreman():
+def foreman_menu():
     builder = ReplyKeyboardBuilder()
-    for text in [
+    for text in (
         "📂 Мои объекты", "💸 Добавить расход", "📊 Отчёт",
         "🖼 Медиа объекта", "⚙️ Настроить объект", "🏢 Мои компании"
-    ]:
+    ):
         builder.button(text=text)
     builder.adjust(2)
     return builder.as_markup(resize_keyboard=True)
 
 
-def cancel_keyboard():
-    return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="⬅️ Отмена")]], resize_keyboard=True)
+def menu_for_role(role: str):
+    return owner_menu() if role == ROLE_OWNER else foreman_menu()
 
 
-def skip_cancel_keyboard():
+def cancel_menu():
     return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="⏭ Пропустить")], [KeyboardButton(text="⬅️ Отмена")]],
-        resize_keyboard=True
+        keyboard=[[KeyboardButton(text="⬅️ Отмена")]], resize_keyboard=True
     )
 
 
-def objects_keyboard(objects):
+def skip_menu():
     return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text=f"🏗 {item['name']}")] for item in objects]
-        + [[KeyboardButton(text="⬅️ Отмена")]],
-        resize_keyboard=True
+        keyboard=[
+            [KeyboardButton(text="⏭ Пропустить")],
+            [KeyboardButton(text="⬅️ Отмена")],
+        ], resize_keyboard=True
     )
 
 
-def categories_keyboard():
+def object_menu(objects):
     return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text=value)] for value in CATEGORIES]
+        keyboard=[[KeyboardButton(text=f"🏗 {row['name']}")] for row in objects]
         + [[KeyboardButton(text="⬅️ Отмена")]], resize_keyboard=True
     )
 
 
-def materials_keyboard():
+def categories_menu():
     return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text=value)] for value in MATERIALS_OPTIONS]
+        keyboard=[[KeyboardButton(text=item)] for item in CATEGORIES]
         + [[KeyboardButton(text="⬅️ Отмена")]], resize_keyboard=True
     )
 
 
-def status_keyboard():
+def materials_menu():
     return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text=value)] for value in STATUSES]
+        keyboard=[[KeyboardButton(text=item)] for item in MATERIALS_OPTIONS]
+        + [[KeyboardButton(text="⬅️ Отмена")]], resize_keyboard=True
+    )
+
+
+def statuses_menu():
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=item)] for item in STATUSES]
         + [[KeyboardButton(text="⏭ Пропустить")], [KeyboardButton(text="⬅️ Отмена")]],
         resize_keyboard=True
     )
 
 
-def extra_fields_keyboard():
+def extra_menu():
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="✅ Заполнить дополнительные данные")],
@@ -262,23 +272,31 @@ def extra_fields_keyboard():
     )
 
 
-def object_fields_keyboard(role: str):
-    rows = (
-        [
-            "📦 Изменить учёт материалов", "📈 Изменить наценку на материалы",
-            "💵 Изменить аванс", "📅 Изменить дату старта", "⏰ Изменить дедлайн",
-            "📌 Изменить статус", "👥 Управление доступом"
-        ] if role == ROLE_OWNER else ["📌 Изменить статус"]
-    )
+def edit_menu(role: str):
+    values = [
+        "📌 Изменить статус"
+    ]
+    if role == ROLE_OWNER:
+        values = [
+            "📦 Изменить учёт материалов",
+            "📈 Изменить наценку на материалы",
+            "💵 Изменить аванс",
+            "📅 Изменить дату старта",
+            "⏰ Изменить дедлайн",
+            "📌 Изменить статус",
+            "👥 Управление доступом",
+        ]
     return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text=value)] for value in rows]
+        keyboard=[[KeyboardButton(text=item)] for item in values]
         + [[KeyboardButton(text="⬅️ Отмена")]], resize_keyboard=True
     )
 
 
-def parse_amount(value: str, allow_zero: bool = False) -> float:
+def parse_amount(value: str, zero_allowed: bool = False) -> float:
     amount = float(value.replace(" ", "").replace(",", "."))
-    if (allow_zero and amount >= 0) or (not allow_zero and amount > 0):
+    if zero_allowed and amount >= 0:
+        return amount
+    if not zero_allowed and amount > 0:
         return amount
     raise ValueError
 
@@ -298,58 +316,49 @@ def valid_date(value: str) -> bool:
         return False
 
 
-def format_optional(value):
+def optional(value):
     return value if value else "не указано"
 
 
-def materials_markup_text(materials_included: bool, markup_percent: float) -> str:
-    return "включены в договор" if materials_included else f"отдельно, наценка {float(markup_percent):g}%"
+def material_text(included: bool, markup: float):
+    if included:
+        return "включены в договор"
+    return f"отдельно, наценка {float(markup):g}%"
 
 
-def main_keyboard_for_role(role: str):
-    return main_menu_owner() if role == ROLE_OWNER else main_menu_foreman()
-
-
-async def get_membership(telegram_id: int, company_id: int):
+async def membership(user_id: int, company_id: int):
     async with db_pool.acquire() as conn:
         return await conn.fetchrow(
             "SELECT * FROM company_members WHERE telegram_id = $1 AND company_id = $2",
-            telegram_id, company_id
+            user_id, company_id
         )
 
 
-async def get_user_companies(telegram_id: int):
+async def companies_for_user(user_id: int):
     async with db_pool.acquire() as conn:
         return await conn.fetch(
             """
             SELECT c.id, c.name, cm.role
             FROM companies c
             JOIN company_members cm ON cm.company_id = c.id
-            WHERE cm.telegram_id = $1 ORDER BY c.id
-            """, telegram_id
+            WHERE cm.telegram_id = $1
+            ORDER BY c.id
+            """, user_id
         )
 
 
-async def get_active_company(message_or_callback) -> int | None:
-    user_id = message_or_callback.from_user.id
+async def current_company(user_or_callback) -> int | None:
+    user_id = user_or_callback.from_user.id
     if user_id in active_company:
         return active_company[user_id]
-    companies = await get_user_companies(user_id)
-    if len(companies) == 1:
-        active_company[user_id] = companies[0]["id"]
-        return companies[0]["id"]
+    rows = await companies_for_user(user_id)
+    if len(rows) == 1:
+        active_company[user_id] = rows[0]["id"]
+        return rows[0]["id"]
     return None
 
 
-async def send_no_company_message(message: Message):
-    await message.answer(
-        "У тебя пока нет ни одной компании.\n\n"
-        "Если ты владелец бизнеса — создай компанию: /create_company\n"
-        "Если тебе прислали ссылку-приглашение — перейди по ней ещё раз."
-    )
-
-
-async def get_objects_for_user(company_id: int, telegram_id: int, role: str):
+async def available_objects(company_id: int, user_id: int, role: str):
     async with db_pool.acquire() as conn:
         if role == ROLE_OWNER:
             return await conn.fetch(
@@ -357,7 +366,9 @@ async def get_objects_for_user(company_id: int, telegram_id: int, role: str):
                 SELECT id, name, contract_amount, materials_included,
                        materials_markup_percent, advance_amount, start_date,
                        deadline, status
-                FROM objects WHERE company_id = $1 ORDER BY id DESC
+                FROM objects
+                WHERE company_id = $1
+                ORDER BY id DESC
                 """, company_id
             )
         return await conn.fetch(
@@ -365,233 +376,211 @@ async def get_objects_for_user(company_id: int, telegram_id: int, role: str):
             SELECT o.id, o.name, o.contract_amount, o.materials_included,
                    o.materials_markup_percent, o.advance_amount, o.start_date,
                    o.deadline, o.status
-            FROM objects o JOIN object_members om ON om.object_id = o.id
-            WHERE o.company_id = $1 AND om.telegram_id = $2 ORDER BY o.id DESC
-            """, company_id, telegram_id
+            FROM objects o
+            JOIN object_members om ON om.object_id = o.id
+            WHERE o.company_id = $1 AND om.telegram_id = $2
+            ORDER BY o.id DESC
+            """, company_id, user_id
         )
 
 
-def build_report_keyboard(objects, selected_ids: set[int]):
-    builder = InlineKeyboardBuilder()
-    for item in objects:
-        mark = "☑️" if item["id"] in selected_ids else "⬜"
-        builder.button(text=f"{mark} 🏗 {item['name']}", callback_data=f"report_toggle:{item['id']}")
-    builder.adjust(1)
-    builder.row(InlineKeyboardButton(text="✅ Выбрать все", callback_data="report_select_all"))
-    builder.row(InlineKeyboardButton(text="📊 Показать отчёт", callback_data="report_show"))
-    builder.row(InlineKeyboardButton(text="⬅️ Отмена", callback_data="report_cancel"))
-    return builder.as_markup()
+async def user_objects(user_id: int):
+    company_id = await current_company(type("UserRef", (), {"from_user": type("User", (), {"id": user_id})()})())
+    if not company_id:
+        return []
+    row = await membership(user_id, company_id)
+    if not row:
+        return []
+    return await available_objects(company_id, user_id, row["role"])
 
 
-async def build_report_text(company_id: int, telegram_id: int, role: str, object_ids: set[int]) -> str:
-    objects = [item for item in await get_objects_for_user(company_id, telegram_id, role) if item["id"] in object_ids]
-    if not objects:
-        return "Не выбрано ни одного объекта."
-    text = "📊 <b>Отчёт по выбранным объектам</b>\n\n"
-    async with db_pool.acquire() as conn:
-        for item in objects:
-            object_id = item["id"]
-            contract_amount = float(item["contract_amount"])
-            markup_percent = float(item["materials_markup_percent"])
-            advance = float(item["advance_amount"])
-            material_sum = float(await conn.fetchval(
-                "SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE object_id = $1 AND category = $2",
-                object_id, "🧱 Материалы"
-            ))
-            expense_sum = float(await conn.fetchval(
-                "SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE object_id = $1", object_id
-            ))
-            material_markup = material_sum * markup_percent / 100
-            materials_billable = material_sum + material_markup if not item["materials_included"] else 0
-            contract_expenses = expense_sum - material_sum if not item["materials_included"] else expense_sum
-            text += (
-                f"<b>{item['name']}</b>\n📌 {item['status']}\n"
-                f"💰 Договор: {contract_amount:,.0f} ₽\n💵 Аванс: {advance:,.0f} ₽\n"
-                f"💳 Осталось получить: {contract_amount - advance:,.0f} ₽\n"
-                f"📦 Материалы: {'включены в договор' if item['materials_included'] else 'отдельно'}\n"
-                f"🧱 Фактические материалы: {material_sum:,.0f} ₽\n"
-                f"📈 Наценка: {markup_percent:g}% ({material_markup:,.0f} ₽)\n"
-                f"🧾 Клиенту за материалы: {materials_billable:,.0f} ₽\n"
-                f"📉 Расходы в договорной части: {contract_expenses:,.0f} ₽\n"
-                f"<b>📊 Остаток по договорной части: {contract_amount - contract_expenses:,.0f} ₽</b>\n\n"
-            )
-    return text
+async def no_company(message: Message):
+    await message.answer(
+        "У тебя пока нет компании.\n\n"
+        "Владелец может создать её командой /create_company, "
+        "а прораб должен перейти по ссылке-приглашению."
+    )
 
 
-# ---------------- Компании ----------------
+# ---------------- Companies ----------------
 
 @router.message(CommandStart(deep_link=True))
-async def start_with_payload(message: Message, command: CommandObject, state: FSMContext):
+async def start_deep_link(message: Message, command: CommandObject, state: FSMContext):
     await state.clear()
-    payload = command.args
-    if payload and payload.startswith("join_"):
-        invite_code = payload.replace("join_", "", 1)
-        async with db_pool.acquire() as conn:
-            company = await conn.fetchrow("SELECT id, name FROM companies WHERE invite_code = $1", invite_code)
-            if not company:
-                await message.answer("Ссылка-приглашение недействительна. Попроси новую ссылку у директора.")
-                return
-            existing = await conn.fetchrow(
-                "SELECT id FROM company_members WHERE company_id = $1 AND telegram_id = $2",
-                company["id"], message.from_user.id
-            )
-            if not existing:
-                await conn.execute(
-                    "INSERT INTO company_members (company_id, telegram_id, name, role) VALUES ($1, $2, $3, $4)",
-                    company["id"], message.from_user.id, message.from_user.full_name, ROLE_FOREMAN
-                )
-        active_company[message.from_user.id] = company["id"]
-        await message.answer(
-            f"✅ Ты присоединился к компании <b>{company['name']}</b> как прораб.\n\n"
-            "Директор должен подключить тебя к конкретным объектам.",
-            parse_mode="HTML", reply_markup=main_menu_foreman()
-        )
+    if not command.args or not command.args.startswith("join_"):
+        await start(message, state)
         return
-    await start(message, state)
+    code = command.args.replace("join_", "", 1)
+    async with db_pool.acquire() as conn:
+        company = await conn.fetchrow(
+            "SELECT id, name FROM companies WHERE invite_code = $1", code
+        )
+        if not company:
+            await message.answer("Ссылка недействительна. Попроси новую ссылку у директора.")
+            return
+        await conn.execute(
+            """
+            INSERT INTO company_members (company_id, telegram_id, name, role)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (company_id, telegram_id) DO NOTHING
+            """,
+            company["id"], message.from_user.id, message.from_user.full_name, ROLE_FOREMAN
+        )
+    active_company[message.from_user.id] = company["id"]
+    await message.answer(
+        f"✅ Ты присоединился к компании <b>{company['name']}</b> как прораб.\n\n"
+        "Директор должен подключить тебя к объектам.",
+        parse_mode="HTML", reply_markup=foreman_menu()
+    )
 
 
 @router.message(CommandStart())
 async def start(message: Message, state: FSMContext):
     await state.clear()
-    companies = await get_user_companies(message.from_user.id)
-    if not companies:
+    rows = await companies_for_user(message.from_user.id)
+    if not rows:
         await message.answer(
             "Привет! Я «Контроль прораба».\n\n"
-            "Если ты владелец бизнеса — создай компанию командой /create_company\n"
-            "Если тебе прислали ссылку — перейди по ней."
+            "Владелец: /create_company\n"
+            "Прораб: перейди по ссылке-приглашению."
         )
         return
-    if len(companies) == 1:
-        active_company[message.from_user.id] = companies[0]["id"]
+    if len(rows) == 1:
+        active_company[message.from_user.id] = rows[0]["id"]
         await message.answer(
-            f"Привет! Ты в компании <b>{companies[0]['name']}</b>.",
-            parse_mode="HTML", reply_markup=main_keyboard_for_role(companies[0]["role"])
+            f"Привет! Ты в компании <b>{rows[0]['name']}</b>.",
+            parse_mode="HTML", reply_markup=menu_for_role(rows[0]["role"])
         )
         return
-    await show_companies_list(message)
+    await company_picker(message)
 
 
-async def show_companies_list(message: Message):
-    companies = await get_user_companies(message.from_user.id)
+async def company_picker(message: Message):
+    rows = await companies_for_user(message.from_user.id)
     builder = InlineKeyboardBuilder()
-    for company in companies:
-        label = "владелец" if company["role"] == ROLE_OWNER else "прораб"
-        builder.button(text=f"🏢 {company['name']} ({label})", callback_data=f"switch_company:{company['id']}")
+    for row in rows:
+        role = "владелец" if row["role"] == ROLE_OWNER else "прораб"
+        builder.button(text=f"🏢 {row['name']} ({role})", callback_data=f"company:{row['id']}")
     builder.adjust(1)
-    await message.answer("Выбери компанию, с которой хочешь работать:", reply_markup=builder.as_markup())
+    await message.answer("Выбери компанию:", reply_markup=builder.as_markup())
 
 
 @router.message(F.text == "🏢 Мои компании", StateFilter(None))
 async def my_companies(message: Message):
-    await show_companies_list(message)
+    await company_picker(message)
 
 
-@router.callback_query(F.data.startswith("switch_company:"))
-async def switch_company(callback: CallbackQuery):
+@router.callback_query(F.data.startswith("company:"))
+async def choose_company(callback: CallbackQuery):
     company_id = int(callback.data.split(":")[1])
     active_company[callback.from_user.id] = company_id
-    membership = await get_membership(callback.from_user.id, company_id)
+    row = await membership(callback.from_user.id, company_id)
     await callback.message.edit_text("✅ Компания выбрана.")
-    await callback.message.answer("Главное меню обновлено.", reply_markup=main_keyboard_for_role(membership["role"]))
+    await callback.message.answer("Меню обновлено.", reply_markup=menu_for_role(row["role"]))
     await callback.answer()
 
 
 @router.message(Command("create_company"), StateFilter(None))
-async def create_company_start(message: Message, state: FSMContext):
-    await state.set_state(CreateCompany.entering_name)
-    await message.answer("Как называется твоя компания?", reply_markup=cancel_keyboard())
+async def create_company(message: Message, state: FSMContext):
+    await state.set_state(CreateCompany.name)
+    await message.answer("Напиши название компании.", reply_markup=cancel_menu())
 
 
-@router.message(CreateCompany.entering_name)
-async def create_company_finish(message: Message, state: FSMContext):
+@router.message(CreateCompany.name)
+async def create_company_save(message: Message, state: FSMContext):
     name = message.text.strip()
     if len(name) < 2:
         await message.answer("Название слишком короткое.")
         return
-    invite_code = secrets.token_hex(4)
+    code = secrets.token_hex(4)
     async with db_pool.acquire() as conn:
         company_id = await conn.fetchval(
-            "INSERT INTO companies (name, owner_telegram_id, invite_code) VALUES ($1, $2, $3) RETURNING id",
-            name, message.from_user.id, invite_code
+            """
+            INSERT INTO companies (name, owner_telegram_id, invite_code)
+            VALUES ($1, $2, $3) RETURNING id
+            """, name, message.from_user.id, code
         )
         await conn.execute(
-            "INSERT INTO company_members (company_id, telegram_id, name, role) VALUES ($1, $2, $3, $4)",
-            company_id, message.from_user.id, message.from_user.full_name, ROLE_OWNER
+            """
+            INSERT INTO company_members (company_id, telegram_id, name, role)
+            VALUES ($1, $2, $3, $4)
+            """, company_id, message.from_user.id, message.from_user.full_name, ROLE_OWNER
         )
     active_company[message.from_user.id] = company_id
     await state.clear()
-    await message.answer(f"✅ Компания <b>{name}</b> создана. Ты — владелец.", parse_mode="HTML", reply_markup=main_menu_owner())
+    await message.answer(f"✅ Компания <b>{name}</b> создана.", parse_mode="HTML", reply_markup=owner_menu())
 
 
 @router.message(F.text == "👥 Пригласить прораба", StateFilter(None))
-async def invite_foreman(message: Message, bot: Bot):
-    company_id = await get_active_company(message)
+async def invite(message: Message, bot_client: Bot):
+    company_id = await current_company(message)
     if not company_id:
-        await send_no_company_message(message)
+        await no_company(message)
         return
-    membership = await get_membership(message.from_user.id, company_id)
-    if not membership or membership["role"] != ROLE_OWNER:
-        await message.answer("Приглашать прорабов может только владелец компании.")
+    row = await membership(message.from_user.id, company_id)
+    if not row or row["role"] != ROLE_OWNER:
+        await message.answer("Приглашать прорабов может только владелец.")
         return
     async with db_pool.acquire() as conn:
-        company = await conn.fetchrow("SELECT invite_code, name FROM companies WHERE id = $1", company_id)
-    link = await create_start_link(bot, f"join_{company['invite_code']}", encode=False)
-    await message.answer(f"Ссылка для входа в «{company['name']}»:\n\n{link}\n\nПосле входа подключи прораба к объектам через «⚙️ Настроить объект».")
+        company = await conn.fetchrow("SELECT name, invite_code FROM companies WHERE id = $1", company_id)
+    link = await create_start_link(bot_client, f"join_{company['invite_code']}", encode=False)
+    await message.answer(f"Ссылка для прораба в компанию «{company['name']}»:\n\n{link}")
 
 
 @router.message(F.text == "⬅️ Отмена")
 async def cancel(message: Message, state: FSMContext):
     await state.clear()
-    company_id = await get_active_company(message)
+    pending_media.pop(message.from_user.id, None)
+    company_id = await current_company(message)
     role = ROLE_FOREMAN
     if company_id:
-        membership = await get_membership(message.from_user.id, company_id)
-        if membership:
-            role = membership["role"]
-    await message.answer("Действие отменено.", reply_markup=main_keyboard_for_role(role))
+        row = await membership(message.from_user.id, company_id)
+        if row:
+            role = row["role"]
+    await message.answer("Действие отменено.", reply_markup=menu_for_role(role))
 
 
-# ---------------- Объекты ----------------
+# ---------------- Objects ----------------
 
 @router.message(F.text == "➕ Новый объект", StateFilter(None))
-async def new_object(message: Message, state: FSMContext):
-    company_id = await get_active_company(message)
+async def add_object_start(message: Message, state: FSMContext):
+    company_id = await current_company(message)
     if not company_id:
-        await send_no_company_message(message)
+        await no_company(message)
         return
-    membership = await get_membership(message.from_user.id, company_id)
-    if not membership or membership["role"] != ROLE_OWNER:
-        await message.answer("Создавать объекты может только владелец компании.")
+    row = await membership(message.from_user.id, company_id)
+    if not row or row["role"] != ROLE_OWNER:
+        await message.answer("Создавать объект может только владелец.")
         return
-    await state.set_state(AddObject.entering_name)
-    await message.answer("Шаг 1. Напиши название объекта.", reply_markup=cancel_keyboard())
+    await state.set_state(AddObject.name)
+    await message.answer("Шаг 1. Название объекта:", reply_markup=cancel_menu())
 
 
-@router.message(AddObject.entering_name)
-async def object_name_entered(message: Message, state: FSMContext):
-    name = message.text.strip()
-    if len(name) < 2:
+@router.message(AddObject.name)
+async def add_object_name(message: Message, state: FSMContext):
+    value = message.text.strip()
+    if len(value) < 2:
         await message.answer("Название слишком короткое.")
         return
-    await state.update_data(name=name)
-    await state.set_state(AddObject.entering_contract_amount)
-    await message.answer("Шаг 2. Введи сумму договора или сметы.", reply_markup=cancel_keyboard())
+    await state.update_data(name=value)
+    await state.set_state(AddObject.contract_amount)
+    await message.answer("Шаг 2. Сумма договора или сметы:", reply_markup=cancel_menu())
 
 
-@router.message(AddObject.entering_contract_amount)
-async def object_contract_amount_entered(message: Message, state: FSMContext):
+@router.message(AddObject.contract_amount)
+async def add_object_amount(message: Message, state: FSMContext):
     try:
-        amount = parse_amount(message.text)
+        value = parse_amount(message.text)
     except ValueError:
         await message.answer("Введи положительную сумму числом.")
         return
-    await state.update_data(contract_amount=amount)
-    await state.set_state(AddObject.choosing_materials)
-    await message.answer("Входят ли материалы в сумму договора / сметы?", reply_markup=materials_keyboard())
+    await state.update_data(contract_amount=value)
+    await state.set_state(AddObject.materials)
+    await message.answer("Материалы входят в договор?", reply_markup=materials_menu())
 
 
-@router.message(AddObject.choosing_materials)
-async def materials_choice(message: Message, state: FSMContext):
+@router.message(AddObject.materials)
+async def add_object_materials(message: Message, state: FSMContext):
     if message.text not in MATERIALS_OPTIONS:
         await message.answer("Выбери вариант кнопкой.")
         return
@@ -599,98 +588,102 @@ async def materials_choice(message: Message, state: FSMContext):
     await state.update_data(materials_included=included)
     if included:
         await state.update_data(materials_markup_percent=0)
-        await state.set_state(AddObject.choosing_extra_fields)
-        await message.answer("Материалы включены. Заполнить дополнительные поля?", reply_markup=extra_fields_keyboard())
+        await state.set_state(AddObject.extra_fields)
+        await message.answer("Заполнить дополнительные поля?", reply_markup=extra_menu())
         return
-    await state.set_state(AddObject.entering_markup)
-    await message.answer("Укажи наценку на материалы в процентах. Если нет — 0.", reply_markup=cancel_keyboard())
+    await state.set_state(AddObject.markup)
+    await message.answer("Наценка на материалы в процентах (0–100):", reply_markup=cancel_menu())
 
 
-@router.message(AddObject.entering_markup)
-async def object_markup_entered(message: Message, state: FSMContext):
+@router.message(AddObject.markup)
+async def add_object_markup(message: Message, state: FSMContext):
     try:
-        markup = parse_percent(message.text)
+        value = parse_percent(message.text)
     except ValueError:
-        await message.answer("Введи процент от 0 до 100.")
+        await message.answer("Введи число от 0 до 100.")
         return
-    await state.update_data(materials_markup_percent=markup)
-    await state.set_state(AddObject.choosing_extra_fields)
-    await message.answer("Заполнить дополнительные поля?", reply_markup=extra_fields_keyboard())
+    await state.update_data(materials_markup_percent=value)
+    await state.set_state(AddObject.extra_fields)
+    await message.answer("Заполнить дополнительные поля?", reply_markup=extra_menu())
 
 
-@router.message(AddObject.choosing_extra_fields)
-async def extra_fields_choice(message: Message, state: FSMContext):
+@router.message(AddObject.extra_fields)
+async def add_object_extra(message: Message, state: FSMContext):
     if message.text == "⏭ Пропустить":
-        await save_new_object(message, state)
+        await save_object(message, state)
         return
     if message.text != "✅ Заполнить дополнительные данные":
         await message.answer("Выбери кнопку.")
         return
-    await state.set_state(AddObject.entering_advance)
-    await message.answer("Укажи полученный аванс. Можно 0 или пропусти.", reply_markup=skip_cancel_keyboard())
+    await state.set_state(AddObject.advance)
+    await message.answer("Аванс, включая 0:", reply_markup=skip_menu())
 
 
-@router.message(AddObject.entering_advance)
-async def object_advance_entered(message: Message, state: FSMContext):
+@router.message(AddObject.advance)
+async def add_object_advance(message: Message, state: FSMContext):
     if message.text == "⏭ Пропустить":
-        await state.update_data(advance_amount=0)
+        value = 0
     else:
         try:
-            await state.update_data(advance_amount=parse_amount(message.text, allow_zero=True))
+            value = parse_amount(message.text, zero_allowed=True)
         except ValueError:
             await message.answer("Введи аванс числом, включая 0.")
             return
-    await state.set_state(AddObject.entering_start_date)
-    await message.answer("Дата старта в формате ДД.ММ.ГГГГ или пропусти.", reply_markup=skip_cancel_keyboard())
+    await state.update_data(advance_amount=value)
+    await state.set_state(AddObject.start_date)
+    await message.answer("Дата старта ДД.ММ.ГГГГ или пропусти:", reply_markup=skip_menu())
 
 
-@router.message(AddObject.entering_start_date)
-async def object_start_date_entered(message: Message, state: FSMContext):
+@router.message(AddObject.start_date)
+async def add_object_start_date(message: Message, state: FSMContext):
     if message.text == "⏭ Пропустить":
-        await state.update_data(start_date=None)
+        value = None
     elif valid_date(message.text.strip()):
-        await state.update_data(start_date=message.text.strip())
+        value = message.text.strip()
     else:
-        await message.answer("Используй формат ДД.ММ.ГГГГ или пропусти.")
+        await message.answer("Формат: ДД.ММ.ГГГГ.")
         return
-    await state.set_state(AddObject.entering_deadline)
-    await message.answer("Дедлайн в формате ДД.ММ.ГГГГ или пропусти.", reply_markup=skip_cancel_keyboard())
+    await state.update_data(start_date=value)
+    await state.set_state(AddObject.deadline)
+    await message.answer("Дедлайн ДД.ММ.ГГГГ или пропусти:", reply_markup=skip_menu())
 
 
-@router.message(AddObject.entering_deadline)
-async def object_deadline_entered(message: Message, state: FSMContext):
+@router.message(AddObject.deadline)
+async def add_object_deadline(message: Message, state: FSMContext):
     if message.text == "⏭ Пропустить":
-        await state.update_data(deadline=None)
+        value = None
     elif valid_date(message.text.strip()):
-        await state.update_data(deadline=message.text.strip())
+        value = message.text.strip()
     else:
-        await message.answer("Используй формат ДД.ММ.ГГГГ или пропусти.")
+        await message.answer("Формат: ДД.ММ.ГГГГ.")
         return
-    await state.set_state(AddObject.choosing_status)
-    await message.answer("Выбери статус или пропусти:", reply_markup=status_keyboard())
+    await state.update_data(deadline=value)
+    await state.set_state(AddObject.status)
+    await message.answer("Статус объекта или пропусти:", reply_markup=statuses_menu())
 
 
-@router.message(AddObject.choosing_status)
-async def object_status_selected(message: Message, state: FSMContext):
+@router.message(AddObject.status)
+async def add_object_status(message: Message, state: FSMContext):
     if message.text == "⏭ Пропустить":
-        await state.update_data(status=STATUSES[0])
+        value = STATUSES[0]
     elif message.text in STATUSES:
-        await state.update_data(status=message.text)
+        value = message.text
     else:
         await message.answer("Выбери статус кнопкой.")
         return
-    await save_new_object(message, state)
+    await state.update_data(status=value)
+    await save_object(message, state)
 
 
-async def save_new_object(message: Message, state: FSMContext):
+async def save_object(message: Message, state: FSMContext):
     data = await state.get_data()
-    company_id = await get_active_company(message)
+    company_id = await current_company(message)
     async with db_pool.acquire() as conn:
         await conn.execute(
             """
             INSERT INTO objects
-            (company_id, created_by, name, contract_amount, materials_included, materials_markup_percent,
-             advance_amount, start_date, deadline, status)
+            (company_id, created_by, name, contract_amount, materials_included,
+             materials_markup_percent, advance_amount, start_date, deadline, status)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             """,
             company_id, message.from_user.id, data["name"], data["contract_amount"],
@@ -699,152 +692,153 @@ async def save_new_object(message: Message, state: FSMContext):
             data.get("status", STATUSES[0])
         )
     await state.clear()
-    await message.answer(
-        "✅ <b>Объект добавлен</b>\n\n"
-        f"🏗 {data['name']}\n💰 Договор: {data['contract_amount']:,.0f} ₽\n"
-        f"📦 Материалы: {materials_markup_text(data.get('materials_included', True), data.get('materials_markup_percent', 0))}",
-        parse_mode="HTML", reply_markup=main_menu_owner()
-    )
+    await message.answer("✅ Объект добавлен.", reply_markup=owner_menu())
 
 
 @router.message(F.text == "📂 Мои объекты", StateFilter(None))
-async def objects_list(message: Message):
-    company_id = await get_active_company(message)
+async def list_objects(message: Message):
+    company_id = await current_company(message)
     if not company_id:
-        await send_no_company_message(message)
+        await no_company(message)
         return
-    membership = await get_membership(message.from_user.id, company_id)
-    objects = await get_objects_for_user(company_id, message.from_user.id, membership["role"])
+    row = await membership(message.from_user.id, company_id)
+    objects = await available_objects(company_id, message.from_user.id, row["role"])
     if not objects:
-        await message.answer("Объектов пока нет или тебе не назначили ни одного объекта.")
+        await message.answer("Доступных объектов пока нет.")
         return
     text = "📂 <b>Мои объекты</b>\n\n"
     for item in objects:
         text += (
-            f"🏗 <b>{item['name']}</b>\n💰 Договор: {item['contract_amount']:,.0f} ₽\n"
-            f"📦 Материалы: {materials_markup_text(item['materials_included'], item['materials_markup_percent'])}\n"
-            f"💵 Аванс: {item['advance_amount']:,.0f} ₽\n📅 Старт: {format_optional(item['start_date'])}\n"
-            f"⏰ Дедлайн: {format_optional(item['deadline'])}\n📌 Статус: {item['status']}\n\n"
+            f"🏗 <b>{item['name']}</b>\n"
+            f"💰 Договор: {float(item['contract_amount']):,.0f} ₽\n"
+            f"📦 Материалы: {material_text(item['materials_included'], item['materials_markup_percent'])}\n"
+            f"💵 Аванс: {float(item['advance_amount']):,.0f} ₽\n"
+            f"📅 Старт: {optional(item['start_date'])}\n"
+            f"⏰ Дедлайн: {optional(item['deadline'])}\n"
+            f"📌 Статус: {item['status']}\n\n"
         )
     await message.answer(text, parse_mode="HTML")
 
 
-# ---------------- Расходы ----------------
+# ---------------- Expenses ----------------
 
 @router.message(F.text == "💸 Добавить расход", StateFilter(None))
-async def add_expense(message: Message, state: FSMContext):
-    company_id = await get_active_company(message)
+async def expense_start(message: Message, state: FSMContext):
+    company_id = await current_company(message)
     if not company_id:
-        await send_no_company_message(message)
+        await no_company(message)
         return
-    membership = await get_membership(message.from_user.id, company_id)
-    objects = await get_objects_for_user(company_id, message.from_user.id, membership["role"])
+    row = await membership(message.from_user.id, company_id)
+    objects = await available_objects(company_id, message.from_user.id, row["role"])
     if not objects:
-        await message.answer("Нет доступных объектов для добавления расхода.")
+        await message.answer("Нет доступных объектов.")
         return
-    await state.set_state(AddExpense.choosing_object)
-    await message.answer("Шаг 1 из 4. Выбери объект:", reply_markup=objects_keyboard(objects))
+    await state.set_state(AddExpense.object_id)
+    await message.answer("Выбери объект:", reply_markup=object_menu(objects))
 
 
-@router.message(AddExpense.choosing_object)
-async def expense_object_selected(message: Message, state: FSMContext):
+@router.message(AddExpense.object_id)
+async def expense_object(message: Message, state: FSMContext):
     if not message.text.startswith("🏗 "):
         await message.answer("Выбери объект кнопкой.")
         return
-    company_id = await get_active_company(message)
-    membership = await get_membership(message.from_user.id, company_id)
+    company_id = await current_company(message)
+    row = await membership(message.from_user.id, company_id)
+    objects = await available_objects(company_id, message.from_user.id, row["role"])
     name = message.text.replace("🏗 ", "", 1).strip()
-    objects = await get_objects_for_user(company_id, message.from_user.id, membership["role"])
     selected = next((item for item in objects if item["name"] == name), None)
     if not selected:
-        await message.answer("Такой объект не найден.")
+        await message.answer("Объект не найден.")
         return
     await state.update_data(object_id=selected["id"], object_name=selected["name"])
-    await state.set_state(AddExpense.entering_amount)
-    await message.answer("Введи сумму расхода.", reply_markup=cancel_keyboard())
+    await state.set_state(AddExpense.amount)
+    await message.answer("Сумма расхода:", reply_markup=cancel_menu())
 
 
-@router.message(AddExpense.entering_amount)
-async def expense_amount_entered(message: Message, state: FSMContext):
+@router.message(AddExpense.amount)
+async def expense_amount(message: Message, state: FSMContext):
     try:
-        amount = parse_amount(message.text)
+        value = parse_amount(message.text)
     except ValueError:
-        await message.answer("Введи положительную сумму числом.")
+        await message.answer("Введи положительную сумму.")
         return
-    await state.update_data(amount=amount)
-    await state.set_state(AddExpense.choosing_category)
-    await message.answer("Выбери вид расхода:", reply_markup=categories_keyboard())
+    await state.update_data(amount=value)
+    await state.set_state(AddExpense.category)
+    await message.answer("Категория расхода:", reply_markup=categories_menu())
 
 
-@router.message(AddExpense.choosing_category)
-async def expense_category_selected(message: Message, state: FSMContext):
+@router.message(AddExpense.category)
+async def expense_category(message: Message, state: FSMContext):
     if message.text not in CATEGORIES:
         await message.answer("Выбери категорию кнопкой.")
         return
     await state.update_data(category=message.text)
-    await state.set_state(AddExpense.entering_note)
-    await message.answer("На что потратил деньги?", reply_markup=cancel_keyboard())
+    await state.set_state(AddExpense.note)
+    await message.answer("На что потратил деньги?", reply_markup=cancel_menu())
 
 
-@router.message(AddExpense.entering_note)
-async def expense_note_entered(message: Message, state: FSMContext):
+@router.message(AddExpense.note)
+async def expense_note(message: Message, state: FSMContext):
     note = message.text.strip()
     if len(note) < 2:
-        await message.answer("Напиши короткое описание траты.")
+        await message.answer("Напиши описание траты.")
         return
     data = await state.get_data()
     async with db_pool.acquire() as conn:
         await conn.execute(
-            "INSERT INTO expenses (object_id, amount, category, note, created_by) VALUES ($1, $2, $3, $4, $5)",
-            data["object_id"], data["amount"], data["category"], note, message.from_user.id
+            """
+            INSERT INTO expenses (object_id, amount, category, note, created_by)
+            VALUES ($1, $2, $3, $4, $5)
+            """, data["object_id"], data["amount"], data["category"], note, message.from_user.id
         )
     await state.clear()
-    company_id = await get_active_company(message)
-    membership = await get_membership(message.from_user.id, company_id)
-    await message.answer(
-        "✅ <b>Расход добавлен</b>\n\n"
-        f"🏗 {data['object_name']}\n💰 {data['amount']:,.0f} ₽\n📌 {data['category']}\n📝 {note}",
-        parse_mode="HTML", reply_markup=main_keyboard_for_role(membership["role"])
-    )
+    company_id = await current_company(message)
+    row = await membership(message.from_user.id, company_id)
+    await message.answer("✅ Расход добавлен.", reply_markup=menu_for_role(row["role"]))
 
 
-# ---------------- Отчёт ----------------
+# ---------------- Report ----------------
 
 @router.message(F.text == "📊 Отчёт", StateFilter(None))
-async def report(message: Message):
-    company_id = await get_active_company(message)
+async def report_start(message: Message):
+    company_id = await current_company(message)
     if not company_id:
-        await send_no_company_message(message)
+        await no_company(message)
         return
-    membership = await get_membership(message.from_user.id, company_id)
-    objects = await get_objects_for_user(company_id, message.from_user.id, membership["role"])
+    row = await membership(message.from_user.id, company_id)
+    objects = await available_objects(company_id, message.from_user.id, row["role"])
     if not objects:
-        await message.answer("Пока нет объектов для отчёта.")
+        await message.answer("Нет объектов для отчёта.")
         return
     report_selection[message.from_user.id] = set()
-    await message.answer("Выбери объекты для отчёта:", reply_markup=build_report_keyboard(objects, set()))
+    builder = InlineKeyboardBuilder()
+    for item in objects:
+        builder.button(text=f"⬜ 🏗 {item['name']}", callback_data=f"report_toggle:{item['id']}")
+    builder.adjust(1)
+    builder.row(InlineKeyboardButton(text="✅ Выбрать все", callback_data="report_all"))
+    builder.row(InlineKeyboardButton(text="📊 Показать", callback_data="report_show"))
+    builder.row(InlineKeyboardButton(text="⬅️ Отмена", callback_data="report_cancel"))
+    await message.answer("Выбери объекты:", reply_markup=builder.as_markup())
 
 
 @router.callback_query(F.data.startswith("report_toggle:"))
 async def report_toggle(callback: CallbackQuery):
     object_id = int(callback.data.split(":")[1])
     selected = report_selection.setdefault(callback.from_user.id, set())
-    selected.symmetric_difference_update({object_id})
-    company_id = await get_active_company(callback)
-    membership = await get_membership(callback.from_user.id, company_id)
-    objects = await get_objects_for_user(company_id, callback.from_user.id, membership["role"])
-    await callback.message.edit_reply_markup(reply_markup=build_report_keyboard(objects, selected))
+    if object_id in selected:
+        selected.remove(object_id)
+    else:
+        selected.add(object_id)
     await callback.answer()
 
 
-@router.callback_query(F.data == "report_select_all")
-async def report_select_all(callback: CallbackQuery):
-    company_id = await get_active_company(callback)
-    membership = await get_membership(callback.from_user.id, company_id)
-    objects = await get_objects_for_user(company_id, callback.from_user.id, membership["role"])
+@router.callback_query(F.data == "report_all")
+async def report_all(callback: CallbackQuery):
+    company_id = await current_company(callback)
+    row = await membership(callback.from_user.id, company_id)
+    objects = await available_objects(company_id, callback.from_user.id, row["role"])
     report_selection[callback.from_user.id] = {item["id"] for item in objects}
-    await callback.message.edit_reply_markup(reply_markup=build_report_keyboard(objects, report_selection[callback.from_user.id]))
-    await callback.answer("Выбраны все объекты")
+    await callback.answer("Выбраны все")
 
 
 @router.callback_query(F.data == "report_cancel")
@@ -858,234 +852,187 @@ async def report_cancel(callback: CallbackQuery):
 async def report_show(callback: CallbackQuery):
     selected = report_selection.get(callback.from_user.id, set())
     if not selected:
-        await callback.answer("Сначала выбери хотя бы один объект.", show_alert=True)
+        await callback.answer("Выбери хотя бы один объект.", show_alert=True)
         return
-    company_id = await get_active_company(callback)
-    membership = await get_membership(callback.from_user.id, company_id)
-    await callback.message.edit_text(
-        await build_report_text(company_id, callback.from_user.id, membership["role"], selected), parse_mode="HTML"
-    )
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT id, name, contract_amount, advance_amount, status
+            FROM objects WHERE id = ANY($1::int[])
+            ORDER BY id DESC
+            """, list(selected)
+        )
+        text = "📊 <b>Отчёт</b>\n\n"
+        for row in rows:
+            expenses = await conn.fetchval(
+                "SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE object_id = $1", row["id"]
+            )
+            text += (
+                f"🏗 <b>{row['name']}</b>\n"
+                f"📌 {row['status']}\n"
+                f"💰 Договор: {float(row['contract_amount']):,.0f} ₽\n"
+                f"💵 Аванс: {float(row['advance_amount']):,.0f} ₽\n"
+                f"💸 Расходы: {float(expenses):,.0f} ₽\n\n"
+            )
+    await callback.message.edit_text(text, parse_mode="HTML")
     report_selection.pop(callback.from_user.id, None)
     await callback.answer()
 
 
-# ---------------- Настройка объектов ----------------
+# ---------------- Object settings and access ----------------
 
 @router.message(F.text == "⚙️ Настроить объект", StateFilter(None))
-async def configure_object(message: Message, state: FSMContext):
-    company_id = await get_active_company(message)
+async def edit_start(message: Message, state: FSMContext):
+    company_id = await current_company(message)
     if not company_id:
-        await send_no_company_message(message)
+        await no_company(message)
         return
-    membership = await get_membership(message.from_user.id, company_id)
-    objects = await get_objects_for_user(company_id, message.from_user.id, membership["role"])
+    row = await membership(message.from_user.id, company_id)
+    objects = await available_objects(company_id, message.from_user.id, row["role"])
     if not objects:
         await message.answer("Нет доступных объектов.")
         return
-    await state.set_state(EditObject.choosing_object)
-    await message.answer("Выбери объект для изменения:", reply_markup=objects_keyboard(objects))
+    await state.set_state(EditObject.object_id)
+    await message.answer("Выбери объект:", reply_markup=object_menu(objects))
 
 
-@router.message(EditObject.choosing_object)
-async def edit_object_selected(message: Message, state: FSMContext):
+@router.message(EditObject.object_id)
+async def edit_object(message: Message, state: FSMContext):
     if not message.text.startswith("🏗 "):
         await message.answer("Выбери объект кнопкой.")
         return
-    company_id = await get_active_company(message)
-    membership = await get_membership(message.from_user.id, company_id)
+    company_id = await current_company(message)
+    row = await membership(message.from_user.id, company_id)
+    objects = await available_objects(company_id, message.from_user.id, row["role"])
     name = message.text.replace("🏗 ", "", 1).strip()
-    objects = await get_objects_for_user(company_id, message.from_user.id, membership["role"])
     selected = next((item for item in objects if item["name"] == name), None)
     if not selected:
-        await message.answer("Такой объект не найден.")
+        await message.answer("Объект не найден.")
         return
-    await state.update_data(object_id=selected["id"], object_name=selected["name"], role=membership["role"])
-    await state.set_state(EditObject.choosing_field)
-    await message.answer(f"Объект: <b>{selected['name']}</b>\nЧто изменить?", parse_mode="HTML", reply_markup=object_fields_keyboard(membership["role"]))
+    await state.update_data(object_id=selected["id"], object_name=selected["name"], role=row["role"])
+    await state.set_state(EditObject.field)
+    await message.answer("Что изменить?", reply_markup=edit_menu(row["role"]))
 
 
-@router.message(EditObject.choosing_field)
-async def edit_field_selected(message: Message, state: FSMContext):
+@router.message(EditObject.field)
+async def edit_field(message: Message, state: FSMContext):
     data = await state.get_data()
     role = data["role"]
-    field_map = {
-        "💵 Изменить аванс": ("advance_amount", "Введи новый аванс числом. Можно 0."),
-        "📅 Изменить дату старта": ("start_date", "Введи дату старта в формате ДД.ММ.ГГГГ."),
-        "⏰ Изменить дедлайн": ("deadline", "Введи дедлайн в формате ДД.ММ.ГГГГ."),
+    fields = {
+        "💵 Изменить аванс": ("advance_amount", "Новый аванс:"),
+        "📅 Изменить дату старта": ("start_date", "Новая дата старта ДД.ММ.ГГГГ:"),
+        "⏰ Изменить дедлайн": ("deadline", "Новый дедлайн ДД.ММ.ГГГГ:"),
     }
-    if message.text == "👥 Управление доступом" and role == ROLE_OWNER:
-        company_id = await get_active_company(message)
-        async with db_pool.acquire() as conn:
-            foremen = await conn.fetch("SELECT telegram_id, name FROM company_members WHERE company_id = $1 AND role = $2", company_id, ROLE_FOREMAN)
-            assigned = await conn.fetch("SELECT telegram_id FROM object_members WHERE object_id = $1", data["object_id"])
-        if not foremen:
-            await message.answer("В компании пока нет прорабов.")
-            return
-        assigned_ids = {row["telegram_id"] for row in assigned}
-        builder = InlineKeyboardBuilder()
-        for foreman in foremen:
-            mark = "☑️" if foreman["telegram_id"] in assigned_ids else "⬜"
-            builder.button(text=f"{mark} {foreman['name'] or foreman['telegram_id']}", callback_data=f"member_toggle:{data['object_id']}:{foreman['telegram_id']}")
-        builder.adjust(1)
-        builder.row(InlineKeyboardButton(text="✅ Готово", callback_data="member_done"))
-        await message.answer("Отметь прорабов с доступом к объекту:", reply_markup=builder.as_markup())
-        return
     if message.text == "📦 Изменить учёт материалов" and role == ROLE_OWNER:
-        await state.set_state(EditObject.choosing_materials)
-        await message.answer("Выбери новый вариант:", reply_markup=materials_keyboard())
+        await state.set_state(EditObject.materials)
+        await message.answer("Выбери вариант:", reply_markup=materials_menu())
         return
     if message.text == "📈 Изменить наценку на материалы" and role == ROLE_OWNER:
-        await state.set_state(EditObject.entering_markup)
-        await message.answer("Введи новую наценку в процентах.", reply_markup=cancel_keyboard())
+        await state.set_state(EditObject.markup)
+        await message.answer("Новая наценка 0–100%:", reply_markup=cancel_menu())
         return
     if message.text == "📌 Изменить статус":
-        await state.set_state(EditObject.choosing_status)
-        await message.answer("Выбери новый статус:", reply_markup=status_keyboard())
+        await state.set_state(EditObject.status)
+        await message.answer("Новый статус:", reply_markup=statuses_menu())
         return
-    if message.text not in field_map or role != ROLE_OWNER:
+    if message.text == "👥 Управление доступом" and role == ROLE_OWNER:
+        await access_menu(message, data["object_id"])
+        return
+    if message.text not in fields or role != ROLE_OWNER:
         await message.answer("Выбери пункт кнопкой.")
         return
-    field, prompt = field_map[message.text]
-    await state.update_data(field=field)
-    await state.set_state(EditObject.entering_value)
-    await message.answer(prompt, reply_markup=cancel_keyboard())
+    field, prompt = fields[message.text]
+    await state.update_data(field_name=field)
+    await state.set_state(EditObject.value)
+    await message.answer(prompt, reply_markup=cancel_menu())
 
 
-@router.callback_query(F.data.startswith("member_toggle:"))
-async def member_toggle(callback: CallbackQuery, bot: Bot):
-    _, object_id_text, telegram_id_text = callback.data.split(":")
-    object_id = int(object_id_text)
-    telegram_id = int(telegram_id_text)
+async def access_menu(message: Message, object_id: int):
+    async with db_pool.acquire() as conn:
+        object_row = await conn.fetchrow("SELECT company_id FROM objects WHERE id = $1", object_id)
+        foremen = await conn.fetch(
+            "SELECT telegram_id, name FROM company_members WHERE company_id = $1 AND role = $2",
+            object_row["company_id"], ROLE_FOREMAN
+        )
+        assigned = await conn.fetch("SELECT telegram_id FROM object_members WHERE object_id = $1", object_id)
+    if not foremen:
+        await message.answer("В компании пока нет прорабов.")
+        return
+    assigned_ids = {row["telegram_id"] for row in assigned}
+    builder = InlineKeyboardBuilder()
+    for person in foremen:
+        mark = "☑️" if person["telegram_id"] in assigned_ids else "⬜"
+        name = person["name"] or str(person["telegram_id"])
+        builder.button(text=f"{mark} {name}", callback_data=f"member:{object_id}:{person['telegram_id']}")
+    builder.adjust(1)
+    builder.row(InlineKeyboardButton(text="✅ Готово", callback_data="member_done"))
+    await message.answer("Выбери прорабов с доступом:", reply_markup=builder.as_markup())
 
+
+@router.callback_query(F.data.startswith("member:"))
+async def toggle_member(callback: CallbackQuery, bot_client: Bot):
+    _, object_text, user_text = callback.data.split(":")
+    object_id = int(object_text)
+    user_id = int(user_text)
     async with db_pool.acquire() as conn:
         exists = await conn.fetchrow(
-            """
-            SELECT id
-            FROM object_members
-            WHERE object_id = $1 AND telegram_id = $2
-            """,
-            object_id,
-            telegram_id
+            "SELECT id FROM object_members WHERE object_id = $1 AND telegram_id = $2",
+            object_id, user_id
         )
-
-        object_row = await conn.fetchrow(
-            """
-            SELECT name, company_id
-            FROM objects
-            WHERE id = $1
-            """,
-            object_id
-        )
-
-        company_row = await conn.fetchrow(
-            """
-            SELECT name
-            FROM companies
-            WHERE id = $1
-            """,
-            object_row["company_id"]
-        )
-
+        object_row = await conn.fetchrow("SELECT name, company_id FROM objects WHERE id = $1", object_id)
+        company_row = await conn.fetchrow("SELECT name FROM companies WHERE id = $1", object_row["company_id"])
         if exists:
-            await conn.execute(
-                """
-                DELETE FROM object_members
-                WHERE object_id = $1 AND telegram_id = $2
-                """,
-                object_id,
-                telegram_id
-            )
+            await conn.execute("DELETE FROM object_members WHERE object_id = $1 AND telegram_id = $2", object_id, user_id)
             added = False
         else:
-            await conn.execute(
-                """
-                INSERT INTO object_members (object_id, telegram_id)
-                VALUES ($1, $2)
-                """,
-                object_id,
-                telegram_id
-            )
+            await conn.execute("INSERT INTO object_members (object_id, telegram_id) VALUES ($1, $2)", object_id, user_id)
             added = True
-
-        foremen = await conn.fetch(
-            """
-            SELECT telegram_id, name
-            FROM company_members
-            WHERE company_id = $1 AND role = $2
-            """,
-            object_row["company_id"],
-            ROLE_FOREMAN
-        )
-
-        assigned = await conn.fetch(
-            """
-            SELECT telegram_id
-            FROM object_members
-            WHERE object_id = $1
-            """,
-            object_id
-        )
-
-    if added:
-        notification_text = (
-            "✅ <b>Тебя назначили на объект</b>\n\n"
-            f"🏗 {object_row['name']}\n"
-            f"🏢 {company_row['name']}"
-        )
-    else:
-        notification_text = (
-            "❌ <b>Тебя отключили от объекта</b>\n\n"
-            f"🏗 {object_row['name']}\n"
-            f"🏢 {company_row['name']}"
-        )
-
+        assigned = await conn.fetch("SELECT telegram_id FROM object_members WHERE object_id = $1", object_id)
     try:
-        await bot.send_message(
-            telegram_id,
-            notification_text,
-            parse_mode="HTML"
-        )
+        if added:
+            text = (
+                "✅ <b>Тебя назначили на объект</b>\n\n"
+                f"🏗 {object_row['name']}\n"
+                f"🏢 {company_row['name']}"
+            )
+        else:
+            text = (
+                "❌ <b>Тебя отключили от объекта</b>\n\n"
+                f"🏗 {object_row['name']}\n"
+                f"🏢 {company_row['name']}"
+            )
+        await bot_client.send_message(user_id, text, parse_mode="HTML")
     except Exception:
-        pass
+        logging.exception("Cannot notify foreman")
+    await access_menu_from_callback(callback, object_id, assigned)
+    await callback.answer("Уведомление отправлено" if added else "Доступ снят")
 
+
+async def access_menu_from_callback(callback: CallbackQuery, object_id: int, assigned):
+    async with db_pool.acquire() as conn:
+        object_row = await conn.fetchrow("SELECT company_id FROM objects WHERE id = $1", object_id)
+        foremen = await conn.fetch(
+            "SELECT telegram_id, name FROM company_members WHERE company_id = $1 AND role = $2",
+            object_row["company_id"], ROLE_FOREMAN
+        )
     assigned_ids = {row["telegram_id"] for row in assigned}
-
     builder = InlineKeyboardBuilder()
-
-    for foreman in foremen:
-        mark = "☑️" if foreman["telegram_id"] in assigned_ids else "⬜"
-        foreman_name = foreman["name"] or str(foreman["telegram_id"])
-
-        builder.button(
-            text=f"{mark} {foreman_name}",
-            callback_data=f"member_toggle:{object_id}:{foreman['telegram_id']}"
-        )
-
+    for person in foremen:
+        mark = "☑️" if person["telegram_id"] in assigned_ids else "⬜"
+        builder.button(text=f"{mark} {person['name'] or person['telegram_id']}", callback_data=f"member:{object_id}:{person['telegram_id']}")
     builder.adjust(1)
-    builder.row(
-        InlineKeyboardButton(
-            text="✅ Готово",
-            callback_data="member_done"
-        )
-    )
-
-    await callback.message.edit_reply_markup(
-        reply_markup=builder.as_markup()
-    )
-
-    await callback.answer(
-        "Уведомление отправлено" if added else "Доступ снят"
-    )
+    builder.row(InlineKeyboardButton(text="✅ Готово", callback_data="member_done"))
+    await callback.message.edit_reply_markup(reply_markup=builder.as_markup())
 
 
 @router.callback_query(F.data == "member_done")
 async def member_done(callback: CallbackQuery):
-    await callback.message.edit_text("✅ Доступ к объекту обновлён.")
+    await callback.message.edit_text("✅ Доступ обновлён.")
     await callback.answer()
 
 
-@router.message(EditObject.choosing_materials)
-async def edit_materials_selected(message: Message, state: FSMContext):
+@router.message(EditObject.materials)
+async def edit_materials(message: Message, state: FSMContext):
     if message.text not in MATERIALS_OPTIONS:
         await message.answer("Выбери вариант кнопкой.")
         return
@@ -1093,11 +1040,25 @@ async def edit_materials_selected(message: Message, state: FSMContext):
     async with db_pool.acquire() as conn:
         await conn.execute("UPDATE objects SET materials_included = $1 WHERE id = $2", message.text == MATERIALS_OPTIONS[0], data["object_id"])
     await state.clear()
-    await message.answer("✅ Учёт материалов обновлён.", reply_markup=main_menu_owner())
+    await message.answer("✅ Учёт материалов обновлён.", reply_markup=owner_menu())
 
 
-@router.message(EditObject.choosing_status)
-async def edit_status_selected(message: Message, state: FSMContext):
+@router.message(EditObject.markup)
+async def edit_markup(message: Message, state: FSMContext):
+    try:
+        value = parse_percent(message.text)
+    except ValueError:
+        await message.answer("Введи значение от 0 до 100.")
+        return
+    data = await state.get_data()
+    async with db_pool.acquire() as conn:
+        await conn.execute("UPDATE objects SET materials_markup_percent = $1 WHERE id = $2", value, data["object_id"])
+    await state.clear()
+    await message.answer("✅ Наценка обновлена.", reply_markup=owner_menu())
+
+
+@router.message(EditObject.status)
+async def edit_status(message: Message, state: FSMContext):
     if message.text not in STATUSES:
         await message.answer("Выбери статус кнопкой.")
         return
@@ -1105,76 +1066,68 @@ async def edit_status_selected(message: Message, state: FSMContext):
     async with db_pool.acquire() as conn:
         await conn.execute("UPDATE objects SET status = $1 WHERE id = $2", message.text, data["object_id"])
     await state.clear()
-    await message.answer("✅ Статус обновлён.", reply_markup=main_keyboard_for_role(data["role"]))
+    await message.answer("✅ Статус обновлён.", reply_markup=menu_for_role(data["role"]))
 
 
-@router.message(EditObject.entering_markup)
-async def edit_markup_entered(message: Message, state: FSMContext):
-    try:
-        markup = parse_percent(message.text)
-    except ValueError:
-        await message.answer("Введи процент от 0 до 100.")
-        return
-    data = await state.get_data()
-    async with db_pool.acquire() as conn:
-        await conn.execute("UPDATE objects SET materials_markup_percent = $1 WHERE id = $2", markup, data["object_id"])
-    await state.clear()
-    await message.answer("✅ Наценка обновлена.", reply_markup=main_menu_owner())
-
-
-@router.message(EditObject.entering_value)
-async def edit_value_entered(message: Message, state: FSMContext):
+@router.message(EditObject.value)
+async def edit_value(message: Message, state: FSMContext):
     data = await state.get_data()
     value = message.text.strip()
-    if data["field"] == "advance_amount":
+    if data["field_name"] == "advance_amount":
         try:
-            value = parse_amount(value, allow_zero=True)
+            value = parse_amount(value, zero_allowed=True)
         except ValueError:
-            await message.answer("Введи аванс числом, включая 0.")
+            await message.answer("Введи аванс числом.")
             return
-    elif data["field"] in ("start_date", "deadline") and not valid_date(value):
-        await message.answer("Используй формат ДД.ММ.ГГГГ.")
+    elif data["field_name"] in ("start_date", "deadline") and not valid_date(value):
+        await message.answer("Формат: ДД.ММ.ГГГГ.")
         return
     async with db_pool.acquire() as conn:
-        await conn.execute(f"UPDATE objects SET {data['field']} = $1 WHERE id = $2", value, data["object_id"])
+        await conn.execute(f"UPDATE objects SET {data['field_name']} = $1 WHERE id = $2", value, data["object_id"])
     await state.clear()
-    await message.answer("✅ Данные обновлены.", reply_markup=main_menu_owner())
+    await message.answer("✅ Данные обновлены.", reply_markup=menu_for_role(data["role"]))
 
 
-# ---------------- Медиа и календарь ----------------
+# ---------------- Media upload ----------------
 
-async def media_objects_for_user(user_id: int):
+async def media_objects(user_id: int):
     company_id = active_company.get(user_id)
     if not company_id:
-        companies = await get_user_companies(user_id)
-        if len(companies) == 1:
-            company_id = companies[0]["id"]
+        rows = await companies_for_user(user_id)
+        if len(rows) == 1:
+            company_id = rows[0]["id"]
             active_company[user_id] = company_id
     if not company_id:
         return []
-    membership = await get_membership(user_id, company_id)
-    return await get_objects_for_user(company_id, user_id, membership["role"])
+    row = await membership(user_id, company_id)
+    if not row:
+        return []
+    return await available_objects(company_id, user_id, row["role"])
 
 
-async def flush_media_album(user_id: int, media_group_id: str):
-    key = (user_id, media_group_id)
-    await asyncio.sleep(1.2)
-    items = media_album_buffers.pop(key, [])
-    media_album_tasks.pop(key, None)
+async def finish_album(user_id: int, group_id: str):
+    key = (user_id, group_id)
+    await asyncio.sleep(1.3)
+    items = album_buffers.pop(key, [])
+    album_tasks.pop(key, None)
     if not items:
         return
-    pending_media_albums[user_id] = [{"file_id": x["file_id"], "media_type": x["media_type"]} for x in items]
-    await bot_instance.send_message(
-        items[0]["chat_id"], "Фото получены. К какому объекту относится этот альбом?",
-        reply_markup=objects_keyboard(await media_objects_for_user(user_id))
+    pending_media[user_id] = [
+        {"file_id": row["file_id"], "media_type": row["media_type"]}
+        for row in items
+    ]
+    await bot.send_message(
+        items[0]["chat_id"],
+        "Фото получены. К какому объекту относится этот альбом?",
+        reply_markup=object_menu(await media_objects(user_id))
     )
 
 
 @router.message(F.photo | F.video, StateFilter(None))
-async def media_received(message: Message, state: FSMContext):
-    objects = await media_objects_for_user(message.from_user.id)
+async def receive_media(message: Message, state: FSMContext):
+    objects = await media_objects(message.from_user.id)
     if not objects:
-        await send_no_company_message(message)
+        await no_company(message)
         return
     if message.photo:
         file_id, media_type = message.photo[-1].file_id, "photo"
@@ -1182,165 +1135,130 @@ async def media_received(message: Message, state: FSMContext):
         file_id, media_type = message.video.file_id, "video"
     if message.media_group_id:
         key = (message.from_user.id, message.media_group_id)
-        media_album_buffers[key].append({"chat_id": message.chat.id, "file_id": file_id, "media_type": media_type})
-        if key not in media_album_tasks:
-            media_album_tasks[key] = asyncio.create_task(flush_media_album(*key))
+        album_buffers[key].append({
+            "chat_id": message.chat.id,
+            "file_id": file_id,
+            "media_type": media_type,
+        })
+        if key not in album_tasks:
+            album_tasks[key] = asyncio.create_task(finish_album(*key))
         return
-    pending_media_albums[message.from_user.id] = [{"file_id": file_id, "media_type": media_type}]
-    await state.set_state(AddMedia.choosing_object)
-    await message.answer("К какому объекту относится это фото/видео?", reply_markup=objects_keyboard(objects))
+    pending_media[message.from_user.id] = [{"file_id": file_id, "media_type": media_type}]
+    await state.set_state(AddMedia.object_id)
+    await message.answer("К какому объекту относится это фото/видео?", reply_markup=object_menu(objects))
 
 
-@router.message(AddMedia.choosing_object)
-async def media_object_selected(message: Message, state: FSMContext):
+@router.message(AddMedia.object_id)
+async def media_object(message: Message, state: FSMContext):
     if not message.text.startswith("🏗 "):
         await message.answer("Выбери объект кнопкой или нажми «⬅️ Отмена».")
         return
-    objects = await media_objects_for_user(message.from_user.id)
+    objects = await media_objects(message.from_user.id)
     name = message.text.replace("🏗 ", "", 1).strip()
     selected = next((item for item in objects if item["name"] == name), None)
     if not selected:
-        await message.answer("Такой объект не найден или недоступен.")
+        await message.answer("Объект не найден или недоступен.")
         return
     await state.update_data(object_id=selected["id"], object_name=selected["name"])
-    await state.set_state(AddMedia.entering_caption)
-    await message.answer("Добавь общий комментарий к публикации или отправь «-».", reply_markup=cancel_keyboard())
+    await state.set_state(AddMedia.caption)
+    await message.answer("Добавь общий комментарий или отправь «-».", reply_markup=cancel_menu())
 
 
-@router.message(AddMedia.entering_caption)
-@router.message(AddMedia.entering_caption)
-async def media_caption_entered(message: Message, state: FSMContext):
+@router.message(AddMedia.caption)
+async def media_caption(message: Message, state: FSMContext):
     caption = message.text.strip()
-
     if caption == "-":
         caption = None
-
     data = await state.get_data()
-    items = pending_media_albums.pop(message.from_user.id, None)
-
-    if not data.get("object_id"):
+    items = pending_media.pop(message.from_user.id, None)
+    if not data.get("object_id") or not items:
         await state.clear()
-        await message.answer(
-            "Не выбран объект. Отправь фото или видео заново.",
-            reply_markup=main_menu_foreman()
-        )
+        await message.answer("Не нашёл выбранный объект или файл. Отправь медиа заново.", reply_markup=foreman_menu())
         return
-
-    if not items:
-        await state.clear()
-        await message.answer(
-            "Не нашёл загруженное фото или альбом. "
-            "Отправь его заново.",
-            reply_markup=main_menu_foreman()
-        )
-        return
-
     try:
         async with db_pool.acquire() as conn:
             group_id = await conn.fetchval(
                 """
-                INSERT INTO media_groups
-                    (object_id, uploaded_by, caption)
-                VALUES ($1, $2, $3)
-                RETURNING id
-                """,
-                data["object_id"],
-                message.from_user.id,
-                caption
+                INSERT INTO media_groups (object_id, uploaded_by, caption)
+                VALUES ($1, $2, $3) RETURNING id
+                """, data["object_id"], message.from_user.id, caption
             )
-
             for item in items:
                 await conn.execute(
                     """
-                    INSERT INTO media
-                        (group_id, telegram_file_id, media_type)
+                    INSERT INTO media (group_id, telegram_file_id, media_type)
                     VALUES ($1, $2, $3)
-                    """,
-                    group_id,
-                    item["file_id"],
-                    item["media_type"]
+                    """, group_id, item["file_id"], item["media_type"]
                 )
-
         await state.clear()
-
-        company_id = await get_active_company(message)
-        membership = await get_membership(
-            message.from_user.id,
-            company_id
-        )
-
+        company_id = await current_company(message)
+        row = await membership(message.from_user.id, company_id)
         await message.answer(
-            f"✅ Сохранено в объект «{data['object_name']}».\n"
-            f"📸 Файлов: {len(items)}",
-            reply_markup=main_keyboard_for_role(membership["role"])
+            f"✅ Сохранено в объект «{data['object_name']}».\n📸 Файлов: {len(items)}",
+            reply_markup=menu_for_role(row["role"])
         )
-
     except Exception:
-        logging.exception("Ошибка сохранения медиа")
-
+        logging.exception("Media save failed")
         await state.clear()
+        await message.answer("Ошибка сохранения медиа. Попробуй отправить ещё раз.", reply_markup=foreman_menu())
 
-        await message.answer(
-            "Произошла ошибка при сохранении фото. "
-            "Попробуй отправить его ещё раз.",
-            reply_markup=main_menu_foreman()
-        )
+
+# ---------------- Media calendar ----------------
 
 @router.message(F.text == "🖼 Медиа объекта", StateFilter(None))
-async def view_media_start(message: Message, state: FSMContext):
-    objects = await media_objects_for_user(message.from_user.id)
+async def media_start(message: Message, state: FSMContext):
+    objects = await media_objects(message.from_user.id)
     if not objects:
-        await send_no_company_message(message)
+        await no_company(message)
         return
-    await state.set_state(ViewMedia.choosing_object)
-    await message.answer("Выбери объект:", reply_markup=objects_keyboard(objects))
+    await state.set_state(ViewMedia.object_id)
+    await message.answer("Выбери объект:", reply_markup=object_menu(objects))
 
 
-@router.message(ViewMedia.choosing_object)
-async def view_media_object_selected(message: Message, state: FSMContext):
+@router.message(ViewMedia.object_id)
+async def media_choose_object(message: Message, state: FSMContext):
     if not message.text.startswith("🏗 "):
-        await message.answer("Выбери объект кнопкой или нажми «⬅️ Отмена».")
+        await message.answer("Выбери объект кнопкой.")
         return
-    objects = await media_objects_for_user(message.from_user.id)
+    objects = await media_objects(message.from_user.id)
     name = message.text.replace("🏗 ", "", 1).strip()
     selected = next((item for item in objects if item["name"] == name), None)
     if not selected:
-        await message.answer("Такой объект не найден или недоступен.")
+        await message.answer("Объект не найден.")
         return
     await state.clear()
     await message.answer(
         f"🖼 <b>Дневник объекта</b>\n🏗 {selected['name']}\n\nВыбери период:",
-        parse_mode="HTML", reply_markup=media_period_keyboard(selected["id"])
+        parse_mode="HTML", reply_markup=period_keyboard(selected["id"])
     )
 
 
-def media_period_keyboard(object_id: int):
+def period_keyboard(object_id: int):
     builder = InlineKeyboardBuilder()
-    builder.button(text="📅 Сегодня", callback_data=f"media_period:{object_id}:today")
-    builder.button(text="📅 Вчера", callback_data=f"media_period:{object_id}:yesterday")
-    builder.button(text="📅 Последние 7 дней", callback_data=f"media_period:{object_id}:7")
-    builder.button(text="📅 Последние 30 дней", callback_data=f"media_period:{object_id}:30")
-    builder.button(text="🗓 Выбрать дату", callback_data=f"media_calendar:{object_id}:0")
+    builder.button(text="📅 Сегодня", callback_data=f"period:{object_id}:today")
+    builder.button(text="📅 Вчера", callback_data=f"period:{object_id}:yesterday")
+    builder.button(text="📅 7 дней", callback_data=f"period:{object_id}:7")
+    builder.button(text="📅 30 дней", callback_data=f"period:{object_id}:30")
+    builder.button(text="🗓 Календарь", callback_data=f"calendar:{object_id}:0")
     builder.adjust(2)
     return builder.as_markup()
 
 
-async def media_date_range(kind: str):
+async def date_range(kind: str):
     today = date.today()
     if kind == "today":
         return today, today
     if kind == "yesterday":
-        yesterday = today - timedelta(days=1)
-        return yesterday, yesterday
-    days = int(kind)
-    return today - timedelta(days=days - 1), today
+        value = today - timedelta(days=1)
+        return value, value
+    return today - timedelta(days=int(kind) - 1), today
 
 
-async def get_media_days(object_id: int, year: int, month: int) -> dict[int, int]:
+async def media_counts(object_id: int, year: int, month: int):
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT created_at::date AS media_date, COUNT(*) AS groups_count
+            SELECT created_at::date AS day, COUNT(*) AS count
             FROM media_groups
             WHERE object_id = $1
               AND EXTRACT(YEAR FROM created_at) = $2
@@ -1348,10 +1266,10 @@ async def get_media_days(object_id: int, year: int, month: int) -> dict[int, int
             GROUP BY created_at::date
             """, object_id, year, month
         )
-    return {row["media_date"].day: int(row["groups_count"]) for row in rows}
+    return {row["day"].day: int(row["count"]) for row in rows}
 
 
-async def send_media_groups_for_range(chat_id: int, object_id: int, start_date: date, end_date: date):
+async def send_media_for_period(chat_id: int, object_id: int, start: date, end: date):
     async with db_pool.acquire() as conn:
         groups = await conn.fetch(
             """
@@ -1359,11 +1277,11 @@ async def send_media_groups_for_range(chat_id: int, object_id: int, start_date: 
             FROM media_groups
             WHERE object_id = $1 AND created_at::date BETWEEN $2 AND $3
             ORDER BY created_at DESC
-            """, object_id, start_date, end_date
+            """, object_id, start, end
         )
         if not groups:
             return None
-        total_files = 0
+        files_total = 0
         for group in groups:
             files = await conn.fetch(
                 "SELECT telegram_file_id, media_type FROM media WHERE group_id = $1 ORDER BY id",
@@ -1371,10 +1289,10 @@ async def send_media_groups_for_range(chat_id: int, object_id: int, start_date: 
             )
             if not files:
                 continue
-            total_files += len(files)
+            files_total += len(files)
             caption = group["created_at"].strftime("%d.%m.%Y %H:%M")
             if group["caption"]:
-                caption += f"\n{html.escape(group['caption'])}"
+                caption += "\n" + html.escape(group["caption"])
             media = []
             for index, item in enumerate(files):
                 item_caption = caption if index == 0 else None
@@ -1382,70 +1300,68 @@ async def send_media_groups_for_range(chat_id: int, object_id: int, start_date: 
                     media.append(InputMediaPhoto(media=item["telegram_file_id"], caption=item_caption, parse_mode="HTML"))
                 else:
                     media.append(InputMediaVideo(media=item["telegram_file_id"], caption=item_caption, parse_mode="HTML"))
-            if len(media) == 1:
-                if media[0].type == "photo":
-                    await bot_instance.send_photo(chat_id, media[0].media, caption=caption, parse_mode="HTML")
+            for offset in range(0, len(media), 10):
+                batch = media[offset:offset + 10]
+                if len(batch) == 1:
+                    if batch[0].type == "photo":
+                        await bot.send_photo(chat_id, batch[0].media, caption=caption, parse_mode="HTML")
+                    else:
+                        await bot.send_video(chat_id, batch[0].media, caption=caption, parse_mode="HTML")
                 else:
-                    await bot_instance.send_video(chat_id, media[0].media, caption=caption, parse_mode="HTML")
-            else:
-                for offset in range(0, len(media), 10):
-                    await bot_instance.send_media_group(chat_id, media=media[offset:offset + 10])
-        return len(groups), total_files
+                    await bot.send_media_group(chat_id, media=batch)
+        return len(groups), files_total
 
 
-@router.callback_query(F.data.startswith("media_period:"))
-async def media_period(callback: CallbackQuery):
+@router.callback_query(F.data.startswith("period:"))
+async def period(callback: CallbackQuery):
     _, object_id, kind = callback.data.split(":")
-    start_date, end_date = await media_date_range(kind)
-    result = await send_media_groups_for_range(callback.message.chat.id, int(object_id), start_date, end_date)
+    start, end = await date_range(kind)
+    result = await send_media_for_period(callback.message.chat.id, int(object_id), start, end)
     if not result:
-        await callback.message.answer("За выбранный период публикаций нет.")
+        await callback.message.answer("За этот период публикаций нет.")
     else:
-        await callback.message.answer(f"📊 Найдено публикаций: {result[0]}\n📷 Файлов: {result[1]}")
+        await callback.message.answer(f"📊 Публикаций: {result[0]}\n📸 Файлов: {result[1]}")
     await callback.answer()
 
 
-MONTH_NAMES = [
+MONTHS = [
     "январь", "февраль", "март", "апрель", "май", "июнь",
     "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"
 ]
 
 
-def month_shift(year: int, month: int, shift: int):
-    index = year * 12 + month - 1 + shift
-    return index // 12, index % 12 + 1
+def shift_month(year: int, month: int, offset: int):
+    value = year * 12 + month - 1 + offset
+    return value // 12, value % 12 + 1
 
 
-async def calendar_keyboard(object_id: int, year: int, month: int):
-    counts = await get_media_days(object_id, year, month)
+async def calendar_markup(object_id: int, year: int, month: int):
+    counts = await media_counts(object_id, year, month)
+    previous_year, previous_month = shift_month(year, month, -1)
+    next_year, next_month = shift_month(year, month, 1)
     builder = InlineKeyboardBuilder()
-    prev_year, prev_month = month_shift(year, month, -1)
-    next_year, next_month = month_shift(year, month, 1)
     builder.row(
-        InlineKeyboardButton(text="◀️", callback_data=f"media_calendar:{object_id}:{prev_year}:{prev_month}"),
-        InlineKeyboardButton(text=f"{MONTH_NAMES[month - 1]} {year}", callback_data="calendar_noop"),
-        InlineKeyboardButton(text="▶️", callback_data=f"media_calendar:{object_id}:{next_year}:{next_month}"),
+        InlineKeyboardButton(text="◀️", callback_data=f"calendar:{object_id}:{previous_year}:{previous_month}"),
+        InlineKeyboardButton(text=f"{MONTHS[month - 1]} {year}", callback_data="calendar_noop"),
+        InlineKeyboardButton(text="▶️", callback_data=f"calendar:{object_id}:{next_year}:{next_month}"),
     )
-    for label in ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]:
-        builder.button(text=label, callback_data="calendar_noop")
+    for text in ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]:
+        builder.button(text=text, callback_data="calendar_noop")
     builder.adjust(7)
-
     first = date(year, month, 1)
-    next_month_date = date(*month_shift(year, month, 1), 1)
-    days_in_month = (next_month_date - first).days
+    next_month_date = date(*shift_month(year, month, 1), 1)
     for _ in range(first.weekday()):
         builder.button(text="·", callback_data="calendar_noop")
-    for day in range(1, days_in_month + 1):
-        count = counts.get(day, 0)
-        label = f"📸{day}" if count else str(day)
-        builder.button(text=label, callback_data=f"media_day:{object_id}:{year:04d}-{month:02d}-{day:02d}")
+    for day in range(1, (next_month_date - first).days + 1):
+        label = f"📸{day}" if day in counts else str(day)
+        builder.button(text=label, callback_data=f"day:{object_id}:{year:04d}-{month:02d}-{day:02d}")
     builder.adjust(7)
-    builder.row(InlineKeyboardButton(text="⬅️ Назад к периодам", callback_data=f"media_back:{object_id}"))
+    builder.row(InlineKeyboardButton(text="⬅️ Назад", callback_data=f"back_period:{object_id}"))
     return builder.as_markup()
 
 
-@router.callback_query(F.data.startswith("media_calendar:"))
-async def media_calendar(callback: CallbackQuery):
+@router.callback_query(F.data.startswith("calendar:"))
+async def calendar(callback: CallbackQuery):
     parts = callback.data.split(":")
     object_id = int(parts[1])
     if len(parts) == 3 and parts[2] == "0":
@@ -1453,26 +1369,26 @@ async def media_calendar(callback: CallbackQuery):
         year, month = today.year, today.month
     else:
         year, month = int(parts[2]), int(parts[3])
-    await callback.message.edit_reply_markup(reply_markup=await calendar_keyboard(object_id, year, month))
+    await callback.message.edit_reply_markup(reply_markup=await calendar_markup(object_id, year, month))
     await callback.answer()
 
 
-@router.callback_query(F.data.startswith("media_day:"))
-async def media_day(callback: CallbackQuery):
-    _, object_id, iso_date = callback.data.split(":")
-    selected = date.fromisoformat(iso_date)
-    result = await send_media_groups_for_range(callback.message.chat.id, int(object_id), selected, selected)
+@router.callback_query(F.data.startswith("day:"))
+async def calendar_day(callback: CallbackQuery):
+    _, object_id, iso = callback.data.split(":")
+    value = date.fromisoformat(iso)
+    result = await send_media_for_period(callback.message.chat.id, int(object_id), value, value)
     if not result:
-        await callback.message.answer(f"За {selected.strftime('%d.%m.%Y')} публикаций нет.")
+        await callback.message.answer(f"За {value.strftime('%d.%m.%Y')} публикаций нет.")
     else:
-        await callback.message.answer(f"📅 {selected.strftime('%d.%m.%Y')}\nПубликаций: {result[0]}\nФайлов: {result[1]}")
+        await callback.message.answer(f"📅 {value.strftime('%d.%m.%Y')}\nПубликаций: {result[0]}\n📸 Файлов: {result[1]}")
     await callback.answer()
 
 
-@router.callback_query(F.data.startswith("media_back:"))
-async def media_back(callback: CallbackQuery):
+@router.callback_query(F.data.startswith("back_period:"))
+async def back_period(callback: CallbackQuery):
     object_id = int(callback.data.split(":")[1])
-    await callback.message.edit_reply_markup(reply_markup=media_period_keyboard(object_id))
+    await callback.message.edit_reply_markup(reply_markup=period_keyboard(object_id))
     await callback.answer()
 
 
@@ -1483,27 +1399,27 @@ async def calendar_noop(callback: CallbackQuery):
 
 @router.message()
 async def fallback(message: Message):
-    company_id = await get_active_company(message)
+    company_id = await current_company(message)
     role = ROLE_FOREMAN
     if company_id:
-        membership = await get_membership(message.from_user.id, company_id)
-        if membership:
-            role = membership["role"]
-    await message.answer("Используй кнопки меню или нажми /start.", reply_markup=main_keyboard_for_role(role))
+        row = await membership(message.from_user.id, company_id)
+        if row:
+            role = row["role"]
+    await message.answer("Используй кнопки меню или /start.", reply_markup=menu_for_role(role))
 
 
 async def main():
-    global bot_instance
+    global bot
     if not TOKEN:
-        raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
+        raise RuntimeError("Не задан BOT_TOKEN")
     if not DATABASE_URL:
-        raise RuntimeError("Не задана переменная окружения DATABASE_URL")
+        raise RuntimeError("Не задан DATABASE_URL")
     await init_db()
-    bot_instance = Bot(token=TOKEN)
-    dp = Dispatcher(storage=MemoryStorage())
-    dp.include_router(router)
-    await bot_instance.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot_instance)
+    bot = Bot(TOKEN)
+    dispatcher = Dispatcher(storage=MemoryStorage())
+    dispatcher.include_router(router)
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dispatcher.start_polling(bot)
 
 
 if __name__ == "__main__":
