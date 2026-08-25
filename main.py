@@ -55,6 +55,7 @@ ROLE_FOREMAN = "foreman"
 
 active_company: dict[int, int] = {}
 report_selection: dict[int, set[int]] = {}
+pending_media: dict[int, dict] = {}
 
 
 class CreateCompany(StatesGroup):
@@ -87,6 +88,15 @@ class EditObject(StatesGroup):
     choosing_status = State()
     choosing_materials = State()
     entering_markup = State()
+
+
+class AddMedia(StatesGroup):
+    choosing_object = State()
+    entering_caption = State()
+
+
+class ViewMedia(StatesGroup):
+    choosing_object = State()
 
 
 async def init_db():
@@ -149,6 +159,17 @@ async def init_db():
                 created_at TIMESTAMP NOT NULL DEFAULT NOW()
             )
         """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS media (
+                id SERIAL PRIMARY KEY,
+                object_id INTEGER NOT NULL REFERENCES objects(id),
+                telegram_file_id TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                caption TEXT,
+                uploaded_by BIGINT NOT NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT NOW()
+            )
+        """)
 
 
 def main_menu_owner():
@@ -157,6 +178,7 @@ def main_menu_owner():
     builder.button(text="📂 Мои объекты")
     builder.button(text="💸 Добавить расход")
     builder.button(text="📊 Отчёт")
+    builder.button(text="🖼 Медиа объекта")
     builder.button(text="⚙️ Настроить объект")
     builder.button(text="👥 Пригласить прораба")
     builder.button(text="🏢 Мои компании")
@@ -169,6 +191,7 @@ def main_menu_foreman():
     builder.button(text="📂 Мои объекты")
     builder.button(text="💸 Добавить расход")
     builder.button(text="📊 Отчёт")
+    builder.button(text="🖼 Медиа объекта")
     builder.button(text="⚙️ Настроить объект")
     builder.button(text="🏢 Мои компании")
     builder.adjust(2)
@@ -585,6 +608,7 @@ async def invite_foreman(message: Message, bot: Bot):
 @router.message(F.text == "⬅️ Отмена")
 async def cancel(message: Message, state: FSMContext):
     await state.clear()
+    pending_media.pop(message.from_user.id, None)
     company_id = await get_active_company(message)
     role = ROLE_FOREMAN
     if company_id:
@@ -1258,6 +1282,165 @@ async def edit_value_entered(message: Message, state: FSMContext):
         )
     await state.clear()
     await message.answer("✅ Данные объекта обновлены.", reply_markup=main_menu_owner())
+
+
+@router.message(F.photo | F.video, StateFilter(None))
+async def media_received(message: Message, state: FSMContext):
+    company_id = await get_active_company(message)
+    if not company_id:
+        await send_no_company_message(message)
+        return
+
+    membership = await get_membership(message.from_user.id, company_id)
+    objects = await get_objects_for_user(company_id, message.from_user.id, membership["role"])
+
+    if not objects:
+        await message.answer("У тебя нет доступных объектов для загрузки медиа.")
+        return
+
+    if message.photo:
+        file_id = message.photo[-1].file_id
+        media_type = "photo"
+    else:
+        file_id = message.video.file_id
+        media_type = "video"
+
+    pending_media[message.from_user.id] = {"file_id": file_id, "media_type": media_type}
+
+    await state.set_state(AddMedia.choosing_object)
+    await message.answer(
+        "К какому объекту относится это фото/видео?",
+        reply_markup=objects_keyboard(objects)
+    )
+
+
+@router.message(AddMedia.choosing_object)
+async def media_object_selected(message: Message, state: FSMContext):
+    if not message.text.startswith("🏗 "):
+        await message.answer("Выбери объект кнопкой или нажми «⬅️ Отмена».")
+        return
+
+    company_id = await get_active_company(message)
+    membership = await get_membership(message.from_user.id, company_id)
+    object_name = message.text.replace("🏗 ", "", 1).strip()
+    objects = await get_objects_for_user(company_id, message.from_user.id, membership["role"])
+    selected = next((item for item in objects if item["name"] == object_name), None)
+
+    if not selected:
+        await message.answer("Такой объект не найден или недоступен.")
+        return
+
+    await state.update_data(object_id=selected["id"], object_name=selected["name"])
+    await state.set_state(AddMedia.entering_caption)
+    await message.answer(
+        "Добавь короткий комментарий к фото/видео.\n"
+        "Если комментарий не нужен, отправь <code>-</code>",
+        parse_mode="HTML",
+        reply_markup=cancel_keyboard()
+    )
+
+
+@router.message(AddMedia.entering_caption)
+async def media_caption_entered(message: Message, state: FSMContext):
+    caption = message.text.strip()
+    if caption == "-":
+        caption = None
+
+    data = await state.get_data()
+    pending = pending_media.pop(message.from_user.id, None)
+
+    if not pending:
+        await message.answer("Не нашёл загруженный файл. Попробуй отправить фото или видео заново.")
+        await state.clear()
+        return
+
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO media (object_id, telegram_file_id, media_type, caption, uploaded_by)
+            VALUES ($1, $2, $3, $4, $5)
+            """,
+            data["object_id"], pending["file_id"], pending["media_type"], caption, message.from_user.id
+        )
+
+    await state.clear()
+    company_id = await get_active_company(message)
+    membership = await get_membership(message.from_user.id, company_id)
+
+    await message.answer(
+        f"✅ Сохранено в объект «{data['object_name']}».",
+        reply_markup=main_keyboard_for_role(membership["role"])
+    )
+
+
+@router.message(F.text == "🖼 Медиа объекта", StateFilter(None))
+async def view_media_start(message: Message, state: FSMContext):
+    company_id = await get_active_company(message)
+    if not company_id:
+        await send_no_company_message(message)
+        return
+
+    membership = await get_membership(message.from_user.id, company_id)
+    objects = await get_objects_for_user(company_id, message.from_user.id, membership["role"])
+
+    if not objects:
+        await message.answer("Нет доступных объектов.")
+        return
+
+    await state.set_state(ViewMedia.choosing_object)
+    await message.answer("Выбери объект, чтобы посмотреть фото и видео:", reply_markup=objects_keyboard(objects))
+
+
+@router.message(ViewMedia.choosing_object)
+async def view_media_object_selected(message: Message, state: FSMContext, bot: Bot):
+    if not message.text.startswith("🏗 "):
+        await message.answer("Выбери объект кнопкой или нажми «⬅️ Отмена».")
+        return
+
+    company_id = await get_active_company(message)
+    membership = await get_membership(message.from_user.id, company_id)
+    object_name = message.text.replace("🏗 ", "", 1).strip()
+    objects = await get_objects_for_user(company_id, message.from_user.id, membership["role"])
+    selected = next((item for item in objects if item["name"] == object_name), None)
+
+    if not selected:
+        await message.answer("Такой объект не найден или недоступен.")
+        return
+
+    async with db_pool.acquire() as conn:
+        media_items = await conn.fetch(
+            """
+            SELECT telegram_file_id, media_type, caption, uploaded_by, created_at
+            FROM media
+            WHERE object_id = $1
+            ORDER BY created_at DESC
+            LIMIT 10
+            """,
+            selected["id"]
+        )
+
+    await state.clear()
+
+    if not media_items:
+        await message.answer(
+            f"По объекту «{selected['name']}» пока нет фото или видео.",
+            reply_markup=main_keyboard_for_role(membership["role"])
+        )
+        return
+
+    await message.answer(
+        f"🖼 Последние медиа по объекту «{selected['name']}»:",
+        reply_markup=main_keyboard_for_role(membership["role"])
+    )
+
+    for item in media_items:
+        date_text = item["created_at"].strftime("%d.%m.%Y %H:%M")
+        caption_text = f"{date_text}\n{item['caption']}" if item["caption"] else date_text
+
+        if item["media_type"] == "photo":
+            await bot.send_photo(message.chat.id, item["telegram_file_id"], caption=caption_text)
+        else:
+            await bot.send_video(message.chat.id, item["telegram_file_id"], caption=caption_text)
 
 
 @router.message()
