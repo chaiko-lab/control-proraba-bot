@@ -969,18 +969,23 @@ async def member_toggle(callback: CallbackQuery, bot: Bot):
         assigned = await conn.fetch("SELECT telegram_id FROM object_members WHERE object_id = $1", object_id)
     try:
         if added:
-    notification_text = (
-        "✅ <b>Тебя назначили на объект</b>\n\n"
-        f"🏗 {object_row['name']}\n"
-        f"🏢 {company_row['name']}"
-    )
-else:
-    notification_text = (
-        "❌ <b>Тебя отключили от объекта</b>\n\n"
-        f"🏗 {object_row['name']}\n"
-        f"🏢 {company_row['name']}"
-    )
+        notification_text = (
+            "✅ <b>Тебя назначили на объект</b>\n\n"
+            f"🏗 {object_row['name']}\n"
+            f"🏢 {company_row['name']}"
+        )
+    else:
+        notification_text = (
+            "❌ <b>Тебя отключили от объекта</b>\n\n"
+            f"🏗 {object_row['name']}\n"
+            f"🏢 {company_row['name']}"
+        )
 
+    await bot.send_message(
+        telegram_id,
+        notification_text,
+        parse_mode="HTML"
+    )
 await bot.send_message(
     telegram_id,
     notification_text,
