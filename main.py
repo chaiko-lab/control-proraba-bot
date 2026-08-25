@@ -953,22 +953,80 @@ async def edit_field_selected(message: Message, state: FSMContext):
 
 @router.callback_query(F.data.startswith("member_toggle:"))
 async def member_toggle(callback: CallbackQuery, bot: Bot):
-    _, object_id, telegram_id = callback.data.split(":")
-    object_id, telegram_id = int(object_id), int(telegram_id)
+    _, object_id_text, telegram_id_text = callback.data.split(":")
+    object_id = int(object_id_text)
+    telegram_id = int(telegram_id_text)
+
     async with db_pool.acquire() as conn:
-        exists = await conn.fetchrow("SELECT id FROM object_members WHERE object_id = $1 AND telegram_id = $2", object_id, telegram_id)
-        object_row = await conn.fetchrow("SELECT name, company_id FROM objects WHERE id = $1", object_id)
-        company_row = await conn.fetchrow("SELECT name FROM companies WHERE id = $1", object_row["company_id"])
+        exists = await conn.fetchrow(
+            """
+            SELECT id
+            FROM object_members
+            WHERE object_id = $1 AND telegram_id = $2
+            """,
+            object_id,
+            telegram_id
+        )
+
+        object_row = await conn.fetchrow(
+            """
+            SELECT name, company_id
+            FROM objects
+            WHERE id = $1
+            """,
+            object_id
+        )
+
+        company_row = await conn.fetchrow(
+            """
+            SELECT name
+            FROM companies
+            WHERE id = $1
+            """,
+            object_row["company_id"]
+        )
+
         if exists:
-            await conn.execute("DELETE FROM object_members WHERE object_id = $1 AND telegram_id = $2", object_id, telegram_id)
+            await conn.execute(
+                """
+                DELETE FROM object_members
+                WHERE object_id = $1 AND telegram_id = $2
+                """,
+                object_id,
+                telegram_id
+            )
             added = False
         else:
-            await conn.execute("INSERT INTO object_members (object_id, telegram_id) VALUES ($1, $2)", object_id, telegram_id)
+            await conn.execute(
+                """
+                INSERT INTO object_members (object_id, telegram_id)
+                VALUES ($1, $2)
+                """,
+                object_id,
+                telegram_id
+            )
             added = True
-        foremen = await conn.fetch("SELECT telegram_id, name FROM company_members WHERE company_id = $1 AND role = $2", object_row["company_id"], ROLE_FOREMAN)
-        assigned = await conn.fetch("SELECT telegram_id FROM object_members WHERE object_id = $1", object_id)
-    try:
-        if added:
+
+        foremen = await conn.fetch(
+            """
+            SELECT telegram_id, name
+            FROM company_members
+            WHERE company_id = $1 AND role = $2
+            """,
+            object_row["company_id"],
+            ROLE_FOREMAN
+        )
+
+        assigned = await conn.fetch(
+            """
+            SELECT telegram_id
+            FROM object_members
+            WHERE object_id = $1
+            """,
+            object_id
+        )
+
+    if added:
         notification_text = (
             "✅ <b>Тебя назначили на объект</b>\n\n"
             f"🏗 {object_row['name']}\n"
@@ -981,27 +1039,43 @@ async def member_toggle(callback: CallbackQuery, bot: Bot):
             f"🏢 {company_row['name']}"
         )
 
-    await bot.send_message(
-        telegram_id,
-        notification_text,
-        parse_mode="HTML"
-    )
-await bot.send_message(
-    telegram_id,
-    notification_text,
-    parse_mode="HTML"
-)
+    try:
+        await bot.send_message(
+            telegram_id,
+            notification_text,
+            parse_mode="HTML"
+        )
     except Exception:
         pass
+
     assigned_ids = {row["telegram_id"] for row in assigned}
+
     builder = InlineKeyboardBuilder()
+
     for foreman in foremen:
         mark = "☑️" if foreman["telegram_id"] in assigned_ids else "⬜"
-        builder.button(text=f"{mark} {foreman['name'] or foreman['telegram_id']}", callback_data=f"member_toggle:{object_id}:{foreman['telegram_id']}")
+        foreman_name = foreman["name"] or str(foreman["telegram_id"])
+
+        builder.button(
+            text=f"{mark} {foreman_name}",
+            callback_data=f"member_toggle:{object_id}:{foreman['telegram_id']}"
+        )
+
     builder.adjust(1)
-    builder.row(InlineKeyboardButton(text="✅ Готово", callback_data="member_done"))
-    await callback.message.edit_reply_markup(reply_markup=builder.as_markup())
-    await callback.answer("Уведомление отправлено" if added else "Доступ снят")
+    builder.row(
+        InlineKeyboardButton(
+            text="✅ Готово",
+            callback_data="member_done"
+        )
+    )
+
+    await callback.message.edit_reply_markup(
+        reply_markup=builder.as_markup()
+    )
+
+    await callback.answer(
+        "Уведомление отправлено" if added else "Доступ снят"
+    )
 
 
 @router.callback_query(F.data == "member_done")
