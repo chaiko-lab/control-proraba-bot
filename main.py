@@ -1,23 +1,31 @@
 import asyncio
 import logging
 import os
-import sqlite3
 from datetime import datetime
 
+import asyncpg
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import KeyboardButton, Message, ReplyKeyboardMarkup
-from aiogram.utils.keyboard import ReplyKeyboardBuilder
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+)
+from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
 
 logging.basicConfig(level=logging.INFO)
 
 TOKEN = os.getenv("BOT_TOKEN")
-DB_PATH = os.getenv("DB_PATH", "construction_bot.db")
+DATABASE_URL = os.getenv("DATABASE_URL")
 
 router = Router()
+db_pool: asyncpg.Pool | None = None
 
 CATEGORIES = [
     "🧱 Материалы",
@@ -40,6 +48,8 @@ MATERIALS_OPTIONS = [
     "✅ Материалы включены в договор",
     "❌ Материалы оплачиваются отдельно",
 ]
+
+report_selection: dict[int, set[int]] = {}
 
 
 class AddExpense(StatesGroup):
@@ -70,51 +80,36 @@ class EditObject(StatesGroup):
     entering_markup = State()
 
 
-def get_connection():
-    return sqlite3.connect(DB_PATH)
+async def init_db():
+    global db_pool
+    db_pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
 
-
-def init_db():
-    with get_connection() as conn:
-        conn.execute("""
+    async with db_pool.acquire() as conn:
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS objects (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
+                id SERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
                 name TEXT NOT NULL,
-                contract_amount REAL NOT NULL DEFAULT 0,
-                materials_included INTEGER NOT NULL DEFAULT 1,
-                materials_markup_percent REAL NOT NULL DEFAULT 0,
-                advance_amount REAL NOT NULL DEFAULT 0,
+                contract_amount NUMERIC NOT NULL DEFAULT 0,
+                materials_included BOOLEAN NOT NULL DEFAULT TRUE,
+                materials_markup_percent NUMERIC NOT NULL DEFAULT 0,
+                advance_amount NUMERIC NOT NULL DEFAULT 0,
                 start_date TEXT,
                 deadline TEXT,
                 status TEXT NOT NULL DEFAULT '📝 Планируется',
-                created_at TEXT NOT NULL
+                created_at TIMESTAMP NOT NULL DEFAULT NOW()
             )
         """)
-        conn.execute("""
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS expenses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                object_id INTEGER NOT NULL,
-                amount REAL NOT NULL,
+                id SERIAL PRIMARY KEY,
+                object_id INTEGER NOT NULL REFERENCES objects(id),
+                amount NUMERIC NOT NULL,
                 category TEXT NOT NULL,
                 note TEXT,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (object_id) REFERENCES objects(id)
+                created_at TIMESTAMP NOT NULL DEFAULT NOW()
             )
         """)
-
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(objects)").fetchall()}
-        migrations = {
-            "materials_included": "ALTER TABLE objects ADD COLUMN materials_included INTEGER NOT NULL DEFAULT 1",
-            "materials_markup_percent": "ALTER TABLE objects ADD COLUMN materials_markup_percent REAL NOT NULL DEFAULT 0",
-            "advance_amount": "ALTER TABLE objects ADD COLUMN advance_amount REAL NOT NULL DEFAULT 0",
-            "start_date": "ALTER TABLE objects ADD COLUMN start_date TEXT",
-            "deadline": "ALTER TABLE objects ADD COLUMN deadline TEXT",
-            "status": "ALTER TABLE objects ADD COLUMN status TEXT NOT NULL DEFAULT '📝 Планируется'",
-        }
-        for column, statement in migrations.items():
-            if column not in columns:
-                conn.execute(statement)
 
 
 def main_keyboard():
@@ -129,39 +124,33 @@ def main_keyboard():
 
 
 def cancel_keyboard():
-    return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="⬅️ Отмена")]],
-        resize_keyboard=True
-    )
+    return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="⬅️ Отмена")]], resize_keyboard=True)
 
 
 def skip_cancel_keyboard():
     return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="⏭ Пропустить")],
-            [KeyboardButton(text="⬅️ Отмена")]
-        ],
+        keyboard=[[KeyboardButton(text="⏭ Пропустить")], [KeyboardButton(text="⬅️ Отмена")]],
         resize_keyboard=True
     )
 
 
-def user_objects(user_id: int):
-    with get_connection() as conn:
-        return conn.execute(
+async def get_user_objects(user_id: int):
+    async with db_pool.acquire() as conn:
+        return await conn.fetch(
             """
             SELECT id, name, contract_amount, materials_included,
                    materials_markup_percent, advance_amount, start_date,
                    deadline, status
             FROM objects
-            WHERE user_id = ?
+            WHERE user_id = $1
             ORDER BY id DESC
             """,
-            (user_id,)
-        ).fetchall()
+            user_id
+        )
 
 
 def objects_keyboard(objects):
-    buttons = [[KeyboardButton(text=f"🏗 {item[1]}")] for item in objects]
+    buttons = [[KeyboardButton(text=f"🏗 {item['name']}")] for item in objects]
     buttons.append([KeyboardButton(text="⬅️ Отмена")])
     return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
 
@@ -239,22 +228,84 @@ def format_optional(value):
     return value if value else "не указано"
 
 
-def materials_text(materials_included: int) -> str:
-    return "включены в договор" if materials_included else "оплачиваются отдельно"
-
-
-def materials_markup_text(materials_included: int, markup_percent: float) -> str:
+def materials_markup_text(materials_included: bool, markup_percent: float) -> str:
     if materials_included:
         return "включены в договор"
-    return f"отдельно, наценка {markup_percent:g}%"
+    return f"отдельно, наценка {float(markup_percent):g}%"
+
+
+def build_report_keyboard(objects, selected_ids: set[int]):
+    builder = InlineKeyboardBuilder()
+
+    for item in objects:
+        mark = "☑️" if item["id"] in selected_ids else "⬜"
+        builder.button(
+            text=f"{mark} 🏗 {item['name']}",
+            callback_data=f"report_toggle:{item['id']}"
+        )
+
+    builder.adjust(1)
+    builder.row(InlineKeyboardButton(text="✅ Выбрать все", callback_data="report_select_all"))
+    builder.row(InlineKeyboardButton(text="📊 Показать отчёт", callback_data="report_show"))
+    builder.row(InlineKeyboardButton(text="⬅️ Отмена", callback_data="report_cancel"))
+    return builder.as_markup()
+
+
+async def build_report_text(user_id: int, object_ids: set[int]) -> str:
+    objects = await get_user_objects(user_id)
+    objects = [item for item in objects if item["id"] in object_ids]
+
+    if not objects:
+        return "Не выбрано ни одного объекта."
+
+    text = "📊 <b>Отчёт по выбранным объектам</b>\n\n"
+
+    async with db_pool.acquire() as conn:
+        for item in objects:
+            object_id = item["id"]
+            contract_amount = float(item["contract_amount"])
+            materials_included = item["materials_included"]
+            markup_percent = float(item["materials_markup_percent"])
+            advance = float(item["advance_amount"])
+
+            expense_sum = float(await conn.fetchval(
+                "SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE object_id = $1", object_id
+            ))
+            material_sum = float(await conn.fetchval(
+                "SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE object_id = $1 AND category = $2",
+                object_id, "🧱 Материалы"
+            ))
+
+            material_markup = material_sum * markup_percent / 100
+            materials_billable = material_sum + material_markup if not materials_included else 0
+            materials_margin = material_markup if not materials_included else 0
+            contract_remaining = contract_amount - advance
+            contract_expenses = expense_sum - material_sum if not materials_included else expense_sum
+            forecast_profit = contract_amount - contract_expenses
+
+            text += (
+                f"<b>{item['name']}</b>\n"
+                f"📌 {item['status']}\n"
+                f"💰 Договор: {contract_amount:,.0f} ₽\n"
+                f"💵 Аванс: {advance:,.0f} ₽\n"
+                f"💳 Осталось получить по договору: {contract_remaining:,.0f} ₽\n"
+                f"📦 Материалы: {'включены в договор' if materials_included else 'оплачиваются отдельно'}\n"
+                f"🧱 Фактические материалы: {material_sum:,.0f} ₽\n"
+                f"📈 Наценка: {markup_percent:g}% ({material_markup:,.0f} ₽)\n"
+                f"🧾 Клиенту за материалы: {materials_billable:,.0f} ₽\n"
+                f"📉 Расходы в договорной части: {contract_expenses:,.0f} ₽\n"
+                f"💼 Маржа на материалах: {materials_margin:,.0f} ₽\n"
+                f"<b>📊 Остаток по договорной части: {forecast_profit:,.0f} ₽</b>\n\n"
+            )
+
+    return text
 
 
 @router.message(CommandStart())
 async def start(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
-        "Привет! Я «Контроль прораба».\n\n"
-        "Помогу вести объекты, расходы и быстро видеть прибыль.",
+        "Привет! Я «Контроль прораба».\n\nПомогу вести объекты, расходы и быстро видеть прибыль.",
         reply_markup=main_keyboard()
     )
 
@@ -269,8 +320,7 @@ async def cancel(message: Message, state: FSMContext):
 async def new_object(message: Message, state: FSMContext):
     await state.set_state(AddObject.entering_name)
     await message.answer(
-        "Шаг 1. Напиши название объекта.\n\n"
-        "Пример: <code>Квартира на Петроградке</code>",
+        "Шаг 1. Напиши название объекта.\n\nПример: <code>Квартира на Петроградке</code>",
         parse_mode="HTML",
         reply_markup=cancel_keyboard()
     )
@@ -285,9 +335,7 @@ async def object_name_entered(message: Message, state: FSMContext):
     await state.update_data(name=name)
     await state.set_state(AddObject.entering_contract_amount)
     await message.answer(
-        f"Объект: <b>{name}</b>\n\n"
-        "Шаг 2. Напиши сумму договора или сметы.\n"
-        "Пример: <code>1850000</code>",
+        f"Объект: <b>{name}</b>\n\nШаг 2. Напиши сумму договора или сметы.\nПример: <code>1850000</code>",
         parse_mode="HTML",
         reply_markup=cancel_keyboard()
     )
@@ -317,23 +365,21 @@ async def materials_choice(message: Message, state: FSMContext):
         return
 
     included = message.text == MATERIALS_OPTIONS[0]
-    await state.update_data(materials_included=1 if included else 0)
+    await state.update_data(materials_included=included)
 
     if included:
         await state.update_data(materials_markup_percent=0)
         await state.set_state(AddObject.choosing_extra_fields)
         await message.answer(
-            "Материалы включены в договор.\n\n"
-            "Хочешь заполнить дополнительные поля?",
+            "Материалы включены в договор.\n\nХочешь заполнить дополнительные поля?",
             reply_markup=extra_fields_keyboard()
         )
         return
 
     await state.set_state(AddObject.entering_markup)
     await message.answer(
-        "Укажи наценку на материалы в процентах.\n\n"
-        "Например, введи <code>15</code> для наценки 15%.\n"
-        "Если наценки нет, введи <code>0</code>.",
+        "Укажи наценку на материалы по умолчанию для этого объекта, в процентах.\n\n"
+        "Например, введи <code>15</code>. Если наценки нет, введи <code>0</code>.",
         parse_mode="HTML",
         reply_markup=cancel_keyboard()
     )
@@ -350,8 +396,7 @@ async def object_markup_entered(message: Message, state: FSMContext):
     await state.update_data(materials_markup_percent=markup)
     await state.set_state(AddObject.choosing_extra_fields)
     await message.answer(
-        f"Наценка на материалы: <b>{markup:g}%</b>.\n\n"
-        "Хочешь заполнить дополнительные поля?",
+        f"Наценка на материалы по умолчанию: <b>{markup:g}%</b>.\n\nХочешь заполнить дополнительные поля?",
         parse_mode="HTML",
         reply_markup=extra_fields_keyboard()
     )
@@ -368,8 +413,7 @@ async def extra_fields_choice(message: Message, state: FSMContext):
 
     await state.set_state(AddObject.entering_advance)
     await message.answer(
-        "Укажи полученный аванс от клиента.\n"
-        "Если аванса не было, введи <code>0</code> или нажми «⏭ Пропустить».",
+        "Укажи полученный аванс от клиента.\nЕсли аванса не было, введи <code>0</code> или нажми «⏭ Пропустить».",
         parse_mode="HTML",
         reply_markup=skip_cancel_keyboard()
     )
@@ -389,8 +433,7 @@ async def object_advance_entered(message: Message, state: FSMContext):
 
     await state.set_state(AddObject.entering_start_date)
     await message.answer(
-        "Укажи дату старта в формате <code>ДД.ММ.ГГГГ</code>.\n"
-        "Например: <code>22.08.2026</code>",
+        "Укажи дату старта в формате <code>ДД.ММ.ГГГГ</code>.\nНапример: <code>22.08.2026</code>",
         parse_mode="HTML",
         reply_markup=skip_cancel_keyboard()
     )
@@ -408,8 +451,7 @@ async def object_start_date_entered(message: Message, state: FSMContext):
 
     await state.set_state(AddObject.entering_deadline)
     await message.answer(
-        "Укажи дедлайн в формате <code>ДД.ММ.ГГГГ</code>.\n"
-        "Например: <code>30.11.2026</code>",
+        "Укажи дедлайн в формате <code>ДД.ММ.ГГГГ</code>.\nНапример: <code>30.11.2026</code>",
         parse_mode="HTML",
         reply_markup=skip_cancel_keyboard()
     )
@@ -443,47 +485,36 @@ async def object_status_selected(message: Message, state: FSMContext):
 
 async def save_new_object(message: Message, state: FSMContext):
     data = await state.get_data()
-    name = data["name"]
-    contract_amount = data["contract_amount"]
-    materials_included = data.get("materials_included", 1)
-    markup_percent = data.get("materials_markup_percent", 0)
-    advance_amount = data.get("advance_amount", 0)
-    start_date = data.get("start_date")
-    deadline = data.get("deadline")
-    status = data.get("status", "📝 Планируется")
 
-    with get_connection() as conn:
-        conn.execute(
+    async with db_pool.acquire() as conn:
+        await conn.execute(
             """
             INSERT INTO objects
             (user_id, name, contract_amount, materials_included, materials_markup_percent,
-             advance_amount, start_date, deadline, status, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             advance_amount, start_date, deadline, status)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             """,
-            (
-                message.from_user.id,
-                name,
-                contract_amount,
-                materials_included,
-                markup_percent,
-                advance_amount,
-                start_date,
-                deadline,
-                status,
-                datetime.now().isoformat()
-            )
+            message.from_user.id,
+            data["name"],
+            data["contract_amount"],
+            data.get("materials_included", True),
+            data.get("materials_markup_percent", 0),
+            data.get("advance_amount", 0),
+            data.get("start_date"),
+            data.get("deadline"),
+            data.get("status", "📝 Планируется"),
         )
 
     await state.clear()
     await message.answer(
         "✅ <b>Объект добавлен</b>\n\n"
-        f"🏗 Название: {name}\n"
-        f"💰 Договор / смета: {contract_amount:,.0f} ₽\n"
-        f"📦 Материалы: {materials_markup_text(materials_included, markup_percent)}\n"
-        f"💵 Полученный аванс: {advance_amount:,.0f} ₽\n"
-        f"📅 Старт: {format_optional(start_date)}\n"
-        f"⏰ Дедлайн: {format_optional(deadline)}\n"
-        f"📌 Статус: {status}",
+        f"🏗 Название: {data['name']}\n"
+        f"💰 Договор / смета: {data['contract_amount']:,.0f} ₽\n"
+        f"📦 Материалы: {materials_markup_text(data.get('materials_included', True), data.get('materials_markup_percent', 0))}\n"
+        f"💵 Полученный аванс: {data.get('advance_amount', 0):,.0f} ₽\n"
+        f"📅 Старт: {format_optional(data.get('start_date'))}\n"
+        f"⏰ Дедлайн: {format_optional(data.get('deadline'))}\n"
+        f"📌 Статус: {data.get('status', '📝 Планируется')}",
         parse_mode="HTML",
         reply_markup=main_keyboard()
     )
@@ -491,29 +522,28 @@ async def save_new_object(message: Message, state: FSMContext):
 
 @router.message(F.text == "📂 Мои объекты", StateFilter(None))
 async def objects_list(message: Message):
-    objects = user_objects(message.from_user.id)
+    objects = await get_user_objects(message.from_user.id)
     if not objects:
         await message.answer("Объектов пока нет. Нажми «➕ Новый объект».")
         return
 
     text = "📂 <b>Мои объекты</b>\n\n"
     for item in objects:
-        object_id, name, contract_amount, materials_included, markup_percent, advance, start_date, deadline, status = item
         text += (
-            f"🏗 <b>{name}</b>\n"
-            f"💰 Договор: {contract_amount:,.0f} ₽\n"
-            f"📦 Материалы: {materials_markup_text(materials_included, markup_percent)}\n"
-            f"💵 Аванс: {advance:,.0f} ₽\n"
-            f"📅 Старт: {format_optional(start_date)}\n"
-            f"⏰ Дедлайн: {format_optional(deadline)}\n"
-            f"📌 Статус: {status}\n\n"
+            f"🏗 <b>{item['name']}</b>\n"
+            f"💰 Договор: {item['contract_amount']:,.0f} ₽\n"
+            f"📦 Материалы: {materials_markup_text(item['materials_included'], item['materials_markup_percent'])}\n"
+            f"💵 Аванс: {item['advance_amount']:,.0f} ₽\n"
+            f"📅 Старт: {format_optional(item['start_date'])}\n"
+            f"⏰ Дедлайн: {format_optional(item['deadline'])}\n"
+            f"📌 Статус: {item['status']}\n\n"
         )
     await message.answer(text, parse_mode="HTML")
 
 
 @router.message(F.text == "💸 Добавить расход", StateFilter(None))
 async def add_expense(message: Message, state: FSMContext):
-    objects = user_objects(message.from_user.id)
+    objects = await get_user_objects(message.from_user.id)
     if not objects:
         await message.answer("Сначала добавь хотя бы один объект.")
         return
@@ -528,15 +558,16 @@ async def expense_object_selected(message: Message, state: FSMContext):
         return
 
     object_name = message.text.replace("🏗 ", "", 1).strip()
-    selected = next((item for item in user_objects(message.from_user.id) if item[1] == object_name), None)
+    objects = await get_user_objects(message.from_user.id)
+    selected = next((item for item in objects if item["name"] == object_name), None)
     if not selected:
         await message.answer("Такой объект не найден. Выбери его ещё раз.")
         return
 
-    await state.update_data(object_id=selected[0], object_name=selected[1])
+    await state.update_data(object_id=selected["id"], object_name=selected["name"])
     await state.set_state(AddExpense.entering_amount)
     await message.answer(
-        f"Объект: <b>{selected[1]}</b>\n\nНапиши фактическую сумму расхода, например <code>48500</code>.",
+        f"Объект: <b>{selected['name']}</b>\n\nНапиши фактическую сумму расхода, например <code>48500</code>.",
         parse_mode="HTML",
         reply_markup=cancel_keyboard()
     )
@@ -562,8 +593,7 @@ async def expense_category_selected(message: Message, state: FSMContext):
     await state.update_data(category=message.text)
     await state.set_state(AddExpense.entering_note)
     await message.answer(
-        "Напиши, на что потратил деньги.\n"
-        "Например: <code>Плиточный клей и затирка</code>",
+        "Напиши, на что потратил деньги.\nНапример: <code>Плиточный клей и затирка</code>",
         parse_mode="HTML",
         reply_markup=cancel_keyboard()
     )
@@ -577,13 +607,13 @@ async def expense_note_entered(message: Message, state: FSMContext):
         return
 
     data = await state.get_data()
-    with get_connection() as conn:
-        conn.execute(
+    async with db_pool.acquire() as conn:
+        await conn.execute(
             """
-            INSERT INTO expenses (object_id, amount, category, note, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO expenses (object_id, amount, category, note)
+            VALUES ($1, $2, $3, $4)
             """,
-            (data["object_id"], data["amount"], data["category"], note, datetime.now().isoformat())
+            data["object_id"], data["amount"], data["category"], note
         )
 
     await state.clear()
@@ -600,50 +630,72 @@ async def expense_note_entered(message: Message, state: FSMContext):
 
 @router.message(F.text == "📊 Отчёт", StateFilter(None))
 async def report(message: Message):
-    objects = user_objects(message.from_user.id)
+    objects = await get_user_objects(message.from_user.id)
     if not objects:
         await message.answer("Пока нет объектов для отчёта.")
         return
 
-    text = "📊 <b>Отчёт по объектам</b>\n\n"
-    with get_connection() as conn:
-        for item in objects:
-            object_id, name, contract_amount, materials_included, markup_percent, advance, start_date, deadline, status = item
-            expense_sum = conn.execute(
-                "SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE object_id = ?",
-                (object_id,)
-            ).fetchone()[0]
-            material_sum = conn.execute(
-                "SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE object_id = ? AND category = ?",
-                (object_id, "🧱 Материалы")
-            ).fetchone()[0]
-            material_markup = material_sum * markup_percent / 100
-            materials_billable = material_sum + material_markup if not materials_included else 0
-            materials_margin = material_markup if not materials_included else 0
-            contract_remaining = contract_amount - advance
-            contract_expenses = expense_sum - material_sum if not materials_included else expense_sum
-            forecast_profit = contract_amount - contract_expenses
+    report_selection[message.from_user.id] = set()
 
-            text += (
-                f"<b>{name}</b>\n"
-                f"📌 {status}\n"
-                f"💰 Договор: {contract_amount:,.0f} ₽\n"
-                f"💵 Аванс: {advance:,.0f} ₽\n"
-                f"💳 Осталось получить по договору: {contract_remaining:,.0f} ₽\n"
-                f"📦 Материалы: {materials_text(materials_included)}\n"
-                f"🧱 Фактические материалы: {material_sum:,.0f} ₽\n"
-                f"📈 Наценка: {markup_percent:g}% ({material_markup:,.0f} ₽)\n"
-                f"🧾 Клиенту за материалы: {materials_billable:,.0f} ₽\n"
-                f"📉 Расходы в договорной части: {contract_expenses:,.0f} ₽\n"
-                f"💼 Маржа на материалах: {materials_margin:,.0f} ₽\n"
-                f"📊 Остаток по договорной части: {forecast_profit:,.0f} ₽\n\n"
-            )
-    await message.answer(text, parse_mode="HTML")
+    await message.answer(
+        "Выбери объекты, по которым нужен отчёт:",
+        reply_markup=build_report_keyboard(objects, report_selection[message.from_user.id])
+    )
+
+
+@router.callback_query(F.data.startswith("report_toggle:"))
+async def report_toggle(callback: CallbackQuery):
+    object_id = int(callback.data.split(":")[1])
+    user_id = callback.from_user.id
+    selected = report_selection.setdefault(user_id, set())
+
+    if object_id in selected:
+        selected.discard(object_id)
+    else:
+        selected.add(object_id)
+
+    objects = await get_user_objects(user_id)
+    await callback.message.edit_reply_markup(reply_markup=build_report_keyboard(objects, selected))
+    await callback.answer()
+
+
+@router.callback_query(F.data == "report_select_all")
+async def report_select_all(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    objects = await get_user_objects(user_id)
+    report_selection[user_id] = {item["id"] for item in objects}
+
+    await callback.message.edit_reply_markup(
+        reply_markup=build_report_keyboard(objects, report_selection[user_id])
+    )
+    await callback.answer("Выбраны все объекты")
+
+
+@router.callback_query(F.data == "report_cancel")
+async def report_cancel(callback: CallbackQuery):
+    report_selection.pop(callback.from_user.id, None)
+    await callback.message.edit_text("Отчёт отменён.")
+    await callback.answer()
+
+
+@router.callback_query(F.data == "report_show")
+async def report_show(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    selected = report_selection.get(user_id, set())
+
+    if not selected:
+        await callback.answer("Сначала выбери хотя бы один объект.", show_alert=True)
+        return
+
+    text = await build_report_text(user_id, selected)
+    await callback.message.edit_text(text, parse_mode="HTML")
+    report_selection.pop(user_id, None)
+    await callback.answer()
 
 
 @router.message(F.text == "⚙️ Настроить объект", StateFilter(None))
 async def configure_object(message: Message, state: FSMContext):
-    objects = user_objects(message.from_user.id)
+    objects = await get_user_objects(message.from_user.id)
     if not objects:
         await message.answer("Сначала добавь объект.")
         return
@@ -657,14 +709,15 @@ async def edit_object_selected(message: Message, state: FSMContext):
         await message.answer("Выбери объект кнопкой или нажми «⬅️ Отмена».")
         return
     object_name = message.text.replace("🏗 ", "", 1).strip()
-    selected = next((item for item in user_objects(message.from_user.id) if item[1] == object_name), None)
+    objects = await get_user_objects(message.from_user.id)
+    selected = next((item for item in objects if item["name"] == object_name), None)
     if not selected:
         await message.answer("Такой объект не найден.")
         return
-    await state.update_data(object_id=selected[0], object_name=selected[1])
+    await state.update_data(object_id=selected["id"], object_name=selected["name"])
     await state.set_state(EditObject.choosing_field)
     await message.answer(
-        f"Объект: <b>{selected[1]}</b>\nЧто изменить?",
+        f"Объект: <b>{selected['name']}</b>\nЧто изменить?",
         parse_mode="HTML",
         reply_markup=object_fields_keyboard()
     )
@@ -683,11 +736,7 @@ async def edit_field_selected(message: Message, state: FSMContext):
         return
     if message.text == "📈 Изменить наценку на материалы":
         await state.set_state(EditObject.entering_markup)
-        await message.answer(
-            "Введи новую наценку на материалы в процентах.\n"
-            "Можно указать 0.",
-            reply_markup=cancel_keyboard()
-        )
+        await message.answer("Введи новую наценку на материалы в процентах. Можно указать 0.", reply_markup=cancel_keyboard())
         return
     if message.text == "📌 Изменить статус":
         await state.set_state(EditObject.choosing_status)
@@ -707,12 +756,12 @@ async def edit_materials_selected(message: Message, state: FSMContext):
     if message.text not in MATERIALS_OPTIONS:
         await message.answer("Выбери один из вариантов кнопкой.")
         return
-    included = 1 if message.text == MATERIALS_OPTIONS[0] else 0
+    included = message.text == MATERIALS_OPTIONS[0]
     data = await state.get_data()
-    with get_connection() as conn:
-        conn.execute(
-            "UPDATE objects SET materials_included = ? WHERE id = ? AND user_id = ?",
-            (included, data["object_id"], message.from_user.id)
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE objects SET materials_included = $1 WHERE id = $2 AND user_id = $3",
+            included, data["object_id"], message.from_user.id
         )
     await state.clear()
     await message.answer("✅ Учёт материалов обновлён.", reply_markup=main_keyboard())
@@ -724,10 +773,10 @@ async def edit_status_selected(message: Message, state: FSMContext):
         await message.answer("Выбери статус кнопкой или нажми «⬅️ Отмена».")
         return
     data = await state.get_data()
-    with get_connection() as conn:
-        conn.execute(
-            "UPDATE objects SET status = ? WHERE id = ? AND user_id = ?",
-            (message.text, data["object_id"], message.from_user.id)
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE objects SET status = $1 WHERE id = $2 AND user_id = $3",
+            message.text, data["object_id"], message.from_user.id
         )
     await state.clear()
     await message.answer("✅ Статус обновлён.", reply_markup=main_keyboard())
@@ -741,10 +790,10 @@ async def edit_markup_entered(message: Message, state: FSMContext):
         await message.answer("Введи процент от 0 до 100, например 15 или 0.")
         return
     data = await state.get_data()
-    with get_connection() as conn:
-        conn.execute(
-            "UPDATE objects SET materials_markup_percent = ? WHERE id = ? AND user_id = ?",
-            (markup, data["object_id"], message.from_user.id)
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE objects SET materials_markup_percent = $1 WHERE id = $2 AND user_id = $3",
+            markup, data["object_id"], message.from_user.id
         )
     await state.clear()
     await message.answer("✅ Наценка на материалы обновлена.", reply_markup=main_keyboard())
@@ -766,10 +815,10 @@ async def edit_value_entered(message: Message, state: FSMContext):
         await message.answer("Используй формат ДД.ММ.ГГГГ.")
         return
 
-    with get_connection() as conn:
-        conn.execute(
-            f"UPDATE objects SET {field} = ? WHERE id = ? AND user_id = ?",
-            (value, data["object_id"], message.from_user.id)
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            f"UPDATE objects SET {field} = $1 WHERE id = $2 AND user_id = $3",
+            value, data["object_id"], message.from_user.id
         )
     await state.clear()
     await message.answer("✅ Данные объекта обновлены.", reply_markup=main_keyboard())
@@ -783,8 +832,11 @@ async def fallback(message: Message):
 async def main():
     if not TOKEN:
         raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
+    if not DATABASE_URL:
+        raise RuntimeError("Не задана переменная окружения DATABASE_URL")
 
-    init_db()
+    await init_db()
+
     bot = Bot(token=TOKEN)
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
