@@ -87,7 +87,6 @@ class EditObject(StatesGroup):
     choosing_status = State()
     choosing_materials = State()
     entering_markup = State()
-    choosing_members = State()
 
 
 async def init_db():
@@ -298,9 +297,6 @@ def extra_fields_keyboard():
 
 
 def object_fields_keyboard(role: str):
-    buttons = [
-        [KeyboardButton(text="📌 Изменить статус")],
-    ]
     if role == ROLE_OWNER:
         buttons = [
             [KeyboardButton(text="📦 Изменить учёт материалов")],
@@ -310,6 +306,10 @@ def object_fields_keyboard(role: str):
             [KeyboardButton(text="⏰ Изменить дедлайн")],
             [KeyboardButton(text="📌 Изменить статус")],
             [KeyboardButton(text="👥 Управление доступом")],
+        ]
+    else:
+        buttons = [
+            [KeyboardButton(text="📌 Изменить статус")],
         ]
     buttons.append([KeyboardButton(text="⬅️ Отмена")])
     return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
@@ -578,7 +578,7 @@ async def invite_foreman(message: Message, bot: Bot):
     await message.answer(
         f"Отправь эту ссылку прорабу, чтобы он присоединился к компании «{company['name']}»:\n\n"
         f"{link}\n\n"
-        "После перехода по ссылке не забудь подключить его к нужным объектам через «⚙️ Настроить объект» → «👥 Управление доступом»."
+        "После перехода по ссылке не забудь подключить его к нужным объектам через «⚙️ Настроить объект» → «👥 Управление доступом» — прораб получит уведомление автоматически."
     )
 
 
@@ -1111,7 +1111,7 @@ async def edit_field_selected(message: Message, state: FSMContext):
 
 
 @router.callback_query(F.data.startswith("member_toggle:"))
-async def member_toggle(callback: CallbackQuery):
+async def member_toggle(callback: CallbackQuery, bot: Bot):
     _, object_id, telegram_id = callback.data.split(":")
     object_id, telegram_id = int(object_id), int(telegram_id)
 
@@ -1120,23 +1120,53 @@ async def member_toggle(callback: CallbackQuery):
             "SELECT id FROM object_members WHERE object_id = $1 AND telegram_id = $2",
             object_id, telegram_id
         )
+
+        object_row = await conn.fetchrow(
+            "SELECT name, company_id FROM objects WHERE id = $1", object_id
+        )
+        company_row = await conn.fetchrow(
+            "SELECT name FROM companies WHERE id = $1", object_row["company_id"]
+        )
+
         if exists:
             await conn.execute(
                 "DELETE FROM object_members WHERE object_id = $1 AND telegram_id = $2",
                 object_id, telegram_id
             )
+            just_added = False
         else:
             await conn.execute(
                 "INSERT INTO object_members (object_id, telegram_id) VALUES ($1, $2)",
                 object_id, telegram_id
             )
+            just_added = True
 
-        company_id = await conn.fetchval("SELECT company_id FROM objects WHERE id = $1", object_id)
         foremen = await conn.fetch(
             "SELECT telegram_id, name FROM company_members WHERE company_id = $1 AND role = $2",
-            company_id, ROLE_FOREMAN
+            object_row["company_id"], ROLE_FOREMAN
         )
         assigned = await conn.fetch("SELECT telegram_id FROM object_members WHERE object_id = $1", object_id)
+
+    try:
+        if just_added:
+            await bot.send_message(
+                telegram_id,
+                "✅ <b>Тебя назначили на объект</b>\n\n"
+                f"🏗 Объект: {object_row['name']}\n"
+                f"🏢 Компания: {company_row['name']}\n\n"
+                "Открой «📂 Мои объекты», чтобы увидеть детали.",
+                parse_mode="HTML"
+            )
+        else:
+            await bot.send_message(
+                telegram_id,
+                "❌ <b>Тебя отключили от объекта</b>\n\n"
+                f"🏗 Объект: {object_row['name']}\n"
+                f"🏢 Компания: {company_row['name']}",
+                parse_mode="HTML"
+            )
+    except Exception:
+        pass
 
     assigned_ids = {row["telegram_id"] for row in assigned}
     builder = InlineKeyboardBuilder()
@@ -1148,7 +1178,7 @@ async def member_toggle(callback: CallbackQuery):
     builder.row(InlineKeyboardButton(text="✅ Готово", callback_data="member_done"))
 
     await callback.message.edit_reply_markup(reply_markup=builder.as_markup())
-    await callback.answer()
+    await callback.answer("Уведомление отправлено" if just_added else "Доступ снят")
 
 
 @router.callback_query(F.data == "member_done")
