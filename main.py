@@ -98,6 +98,14 @@ class EditObject(StatesGroup):
     status = State()
 
 
+class ManageExpense(StatesGroup):
+    object_id = State()
+    expense_id = State()
+    field = State()
+    value = State()
+    confirm_delete = State()
+
+
 class AddMedia(StatesGroup):
     object_id = State()
     caption = State()
@@ -203,8 +211,9 @@ async def init_db():
 def owner_menu():
     builder = ReplyKeyboardBuilder()
     for text in (
-        "➕ Новый объект", "📂 Мои объекты", "💸 Добавить расход", "📊 Отчёт",
-        "🖼 Медиа объекта", "⚙️ Настроить объект", "👥 Пригласить прораба", "🏢 Мои компании"
+        "➕ Новый объект", "📂 Мои объекты", "💸 Добавить расход", "✏️ Редактировать расход",
+        "🗑 Удалить расход", "📊 Отчёт", "🖼 Медиа объекта", "⚙️ Настроить объект",
+        "👥 Пригласить прораба", "🏢 Мои компании"
     ):
         builder.button(text=text)
     builder.adjust(2)
@@ -214,8 +223,9 @@ def owner_menu():
 def foreman_menu():
     builder = ReplyKeyboardBuilder()
     for text in (
-        "📂 Мои объекты", "💸 Добавить расход", "📊 Отчёт",
-        "🖼 Медиа объекта", "⚙️ Настроить объект", "🏢 Мои компании"
+        "📂 Мои объекты", "💸 Добавить расход", "✏️ Редактировать расход",
+        "🗑 Удалить расход", "📊 Отчёт", "🖼 Медиа объекта",
+        "⚙️ Настроить объект", "🏢 Мои компании"
     ):
         builder.button(text=text)
     builder.adjust(2)
@@ -288,6 +298,38 @@ def edit_menu(role: str):
         keyboard=[[KeyboardButton(text=item)] for item in values]
         + [[KeyboardButton(text="⬅️ Отмена")]], resize_keyboard=True
     )
+
+
+def expense_edit_menu():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="💰 Изменить сумму"), KeyboardButton(text="📌 Изменить категорию")],
+            [KeyboardButton(text="📝 Изменить комментарий"), KeyboardButton(text="🗑 Удалить расход")],
+            [KeyboardButton(text="⬅️ Отмена")],
+        ], resize_keyboard=True
+    )
+
+
+def expense_delete_menu():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="✅ Да, удалить")],
+            [KeyboardButton(text="❌ Нет, оставить")],
+        ], resize_keyboard=True
+    )
+
+
+def expense_choice_menu(expenses):
+    rows = []
+    for row in expenses:
+        note = str(row["note"] or "без комментария").replace("\n", " ")
+        rows.append([
+            KeyboardButton(
+                text=f"🧾 {row['id']} — {float(row['amount']):,.0f} ₽ — {row['category']} — {note[:32]}"
+            )
+        ])
+    rows.append([KeyboardButton(text="⬅️ Отмена")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
 def parse_amount(value: str, zero_allowed: bool = False) -> float:
@@ -1128,6 +1170,261 @@ async def edit_value(message: Message, state: FSMContext):
         await conn.execute(f"UPDATE objects SET {data['field_name']} = $1 WHERE id = $2", value, data["object_id"])
     await state.clear()
     await message.answer("✅ Данные обновлены.", reply_markup=menu_for_role(data["role"]))
+
+
+async def expense_rows_for_user(user_id: int, company_id: int, role: str, object_id: int):
+    async with db_pool.acquire() as conn:
+        if role == ROLE_OWNER:
+            return await conn.fetch(
+                """
+                SELECT e.id, e.object_id, e.amount, e.category, e.note, e.created_by, e.created_at
+                FROM expenses e
+                JOIN objects o ON o.id = e.object_id
+                WHERE o.company_id = $1 AND e.object_id = $2
+                ORDER BY e.created_at DESC
+                """,
+                company_id, object_id,
+            )
+        return await conn.fetch(
+            """
+            SELECT e.id, e.object_id, e.amount, e.category, e.note, e.created_by, e.created_at
+            FROM expenses e
+            JOIN objects o ON o.id = e.object_id
+            WHERE o.company_id = $1 AND e.object_id = $2 AND e.created_by = $3
+            ORDER BY e.created_at DESC
+            """,
+            company_id, object_id, user_id,
+        )
+
+
+async def notify_expense_event(message: Message, company_id: int, object_id: int, expense_id: int, title: str, body: str):
+    async with db_pool.acquire() as conn:
+        owner_ids = await conn.fetch(
+            """
+            SELECT cm.telegram_id
+            FROM company_members cm
+            WHERE cm.company_id = $1 AND cm.role = $2
+            """,
+            company_id, ROLE_OWNER
+        )
+        object_name = await conn.fetchval("SELECT name FROM objects WHERE id = $1", object_id)
+    await notify_owners(
+        owner_ids,
+        f"{title}\n\n"
+        f"🏗 {object_name}\n"
+        f"👷 {html.escape(message.from_user.full_name)}\n"
+        f"🧾 Расход #{expense_id}\n{body}"
+    )
+
+
+async def expense_manage_start(message: Message, state: FSMContext, action: str):
+    company_id = await current_company(message)
+    if not company_id:
+        await no_company(message)
+        return
+    row = await membership(message.from_user.id, company_id)
+    if not row:
+        await no_company(message)
+        return
+    objects = await available_objects(company_id, message.from_user.id, row["role"])
+    if not objects:
+        await message.answer("Нет доступных объектов.")
+        return
+    await state.clear()
+    await state.update_data(action=action, role=row["role"])
+    await state.set_state(ManageExpense.object_id)
+    await message.answer("Выбери объект:", reply_markup=object_menu(objects))
+
+
+@router.message(F.text == "✏️ Редактировать расход", StateFilter(None))
+async def expense_edit_start(message: Message, state: FSMContext):
+    await expense_manage_start(message, state, "edit")
+
+
+@router.message(F.text == "🗑 Удалить расход", StateFilter(None))
+async def expense_delete_start(message: Message, state: FSMContext):
+    await expense_manage_start(message, state, "delete")
+
+
+@router.message(ManageExpense.object_id)
+async def expense_manage_object(message: Message, state: FSMContext):
+    if not message.text.startswith("🏗 "):
+        await message.answer("Выбери объект кнопкой.")
+        return
+    data = await state.get_data()
+    company_id = await current_company(message)
+    row = await membership(message.from_user.id, company_id)
+    objects = await available_objects(company_id, message.from_user.id, row["role"])
+    name = message.text.replace("🏗 ", "", 1).strip()
+    selected = next((item for item in objects if item["name"] == name), None)
+    if not selected:
+        await message.answer("Объект не найден.")
+        return
+    expenses = await expense_rows_for_user(message.from_user.id, company_id, row["role"], selected["id"])
+    if not expenses:
+        await state.clear()
+        await message.answer("В этом объекте нет расходов для редактирования.", reply_markup=menu_for_role(row["role"]))
+        return
+    await state.update_data(object_id=selected["id"], object_name=selected["name"], role=row["role"])
+    await state.set_state(ManageExpense.expense_id)
+    await message.answer("Выбери расход:", reply_markup=expense_choice_menu(expenses))
+
+
+@router.message(ManageExpense.expense_id)
+async def expense_manage_choice(message: Message, state: FSMContext):
+    text = message.text.strip()
+    if text == "⬅️ Отмена":
+        data = await state.get_data()
+        role = data.get("role", ROLE_FOREMAN)
+        await state.clear()
+        await message.answer("Отменено.", reply_markup=menu_for_role(role))
+        return
+    try:
+        expense_id = int(text.split(" — ", 1)[0].replace("🧾 ", ""))
+    except ValueError:
+        await message.answer("Выбери расход кнопкой.")
+        return
+    data = await state.get_data()
+    company_id = await current_company(message)
+    row = await membership(message.from_user.id, company_id)
+    expenses = await expense_rows_for_user(message.from_user.id, company_id, row["role"], data["object_id"])
+    selected = next((item for item in expenses if item["id"] == expense_id), None)
+    if not selected:
+        await message.answer("Такой расход не найден или недоступен для тебя.")
+        return
+    await state.update_data(expense_id=expense_id, expense_amount=selected["amount"], expense_category=selected["category"], expense_note=selected["note"])
+    if data["action"] == "edit":
+        await state.set_state(ManageExpense.field)
+        await message.answer("Что изменить в расходе?", reply_markup=expense_edit_menu())
+        return
+    await state.set_state(ManageExpense.confirm_delete)
+    await message.answer(
+        f"Удалить расход #{expense_id}\n💰 {float(selected['amount']):,.0f} ₽\n📌 {selected['category']}\n📝 {selected['note'] or 'без комментария'}?",
+        reply_markup=expense_delete_menu()
+    )
+
+
+@router.message(ManageExpense.field)
+async def expense_manage_field(message: Message, state: FSMContext):
+    if message.text == "💰 Изменить сумму":
+        await state.update_data(field_name="amount")
+        await state.set_state(ManageExpense.value)
+        await message.answer("Новая сумма расхода:", reply_markup=cancel_menu())
+        return
+    if message.text == "📌 Изменить категорию":
+        await state.update_data(field_name="category")
+        await state.set_state(ManageExpense.value)
+        await message.answer("Новая категория расхода:", reply_markup=categories_menu())
+        return
+    if message.text == "📝 Изменить комментарий":
+        await state.update_data(field_name="note")
+        await state.set_state(ManageExpense.value)
+        await message.answer("Новый комментарий к расходу:", reply_markup=cancel_menu())
+        return
+    if message.text == "🗑 Удалить расход":
+        await state.set_state(ManageExpense.confirm_delete)
+        data = await state.get_data()
+        async with db_pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT amount, category, note FROM expenses WHERE id = $1", data["expense_id"])
+        await message.answer(
+            f"Удалить расход #{data['expense_id']}\n💰 {float(row['amount']):,.0f} ₽\n📌 {row['category']}\n📝 {row['note'] or 'без комментария'}?",
+            reply_markup=expense_delete_menu()
+        )
+        return
+    if message.text == "⬅️ Отмена":
+        data = await state.get_data()
+        role = data.get("role", ROLE_FOREMAN)
+        await state.clear()
+        await message.answer("Отменено.", reply_markup=menu_for_role(role))
+        return
+    await message.answer("Выбери действие кнопкой.")
+
+
+@router.message(ManageExpense.value)
+async def expense_manage_value(message: Message, state: FSMContext):
+    data = await state.get_data()
+    field_name = data["field_name"]
+    try:
+        if field_name == "amount":
+            value = parse_amount(message.text)
+        elif field_name == "category":
+            if message.text not in CATEGORIES:
+                await message.answer("Выбери категорию кнопкой.")
+                return
+            value = message.text
+        elif field_name == "note":
+            value = message.text.strip()
+            if len(value) < 2:
+                await message.answer("Напиши комментарий длиной не меньше 2 символов.")
+                return
+        else:
+            value = message.text.strip()
+    except ValueError:
+        await message.answer("Введи корректное значение.")
+        return
+    async with db_pool.acquire() as conn:
+        old_row = await conn.fetchrow("SELECT * FROM expenses WHERE id = $1", data["expense_id"])
+        if not old_row:
+            await state.clear()
+            await message.answer("Расход уже удалён.", reply_markup=menu_for_role(data.get("role", ROLE_FOREMAN)))
+            return
+        await conn.execute(
+            f"UPDATE expenses SET {field_name} = $1 WHERE id = $2",
+            value, data["expense_id"]
+        )
+    await notify_expense_event(
+        message,
+        await current_company(message),
+        data["object_id"],
+        data["expense_id"],
+        "✏️ <b>Расход изменён</b>",
+        (
+            f"💰 Было: {float(old_row['amount']):,.0f} ₽ → {float(value):,.0f} ₽\n"
+            if field_name == "amount"
+            else ""
+        ) + (
+            f"📌 Было: {old_row['category']} → {value}\n"
+            if field_name == "category"
+            else ""
+        ) + (
+            f"📝 Было: {html.escape(str(old_row['note'] or 'без комментария'))} → {html.escape(str(value))}"
+            if field_name == "note"
+            else ""
+        )
+    )
+    await state.clear()
+    await message.answer("✅ Расход обновлён.", reply_markup=menu_for_role(data["role"]))
+
+
+@router.message(ManageExpense.confirm_delete)
+async def expense_delete_confirm(message: Message, state: FSMContext):
+    if message.text == "✅ Да, удалить":
+        data = await state.get_data()
+        async with db_pool.acquire() as conn:
+            old_row = await conn.fetchrow("SELECT * FROM expenses WHERE id = $1", data["expense_id"])
+            if not old_row:
+                await state.clear()
+                await message.answer("Расход уже удалён.", reply_markup=menu_for_role(data.get("role", ROLE_FOREMAN)))
+                return
+            await conn.execute("DELETE FROM expenses WHERE id = $1", data["expense_id"])
+        await notify_expense_event(
+            message,
+            await current_company(message),
+            data["object_id"],
+            data["expense_id"],
+            "🗑 <b>Расход удалён</b>",
+            f"💰 Сумма: {float(old_row['amount']):,.0f} ₽\n📌 Категория: {old_row['category']}\n📝 Комментарий: {html.escape(str(old_row['note'] or 'без комментария'))}"
+        )
+        await state.clear()
+        await message.answer("✅ Расход удалён.", reply_markup=menu_for_role(data["role"]))
+        return
+    if message.text in ("❌ Нет, оставить", "⬅️ Отмена"):
+        data = await state.get_data()
+        role = data.get("role", ROLE_FOREMAN)
+        await state.clear()
+        await message.answer("Удаление отменено.", reply_markup=menu_for_role(role))
+        return
+    await message.answer("Подтверди удаление кнопкой.")
 
 
 # ---------------- Media upload ----------------
