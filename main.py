@@ -512,20 +512,71 @@ async def create_company_save(message: Message, state: FSMContext):
 
 
 @router.message(F.text == "👥 Пригласить прораба", StateFilter(None))
-async def invite(message: Message, bot_client: Bot):
+async def invite(message: Message):
     company_id = await current_company(message)
+
     if not company_id:
         await no_company(message)
         return
-    row = await membership(message.from_user.id, company_id)
-    if not row or row["role"] != ROLE_OWNER:
-        await message.answer("Приглашать прорабов может только владелец.")
-        return
-    async with db_pool.acquire() as conn:
-        company = await conn.fetchrow("SELECT name, invite_code FROM companies WHERE id = $1", company_id)
-    link = await create_start_link(bot_client, f"join_{company['invite_code']}", encode=False)
-    await message.answer(f"Ссылка для прораба в компанию «{company['name']}»:\n\n{link}")
 
+    member = await membership(
+        message.from_user.id,
+        company_id
+    )
+
+    if not member:
+        await message.answer(
+            "Не удалось определить твою роль в компании."
+        )
+        return
+
+    if member["role"] != ROLE_OWNER:
+        await message.answer(
+            "Приглашать прорабов может только владелец компании."
+        )
+        return
+
+    async with db_pool.acquire() as conn:
+        company = await conn.fetchrow(
+            """
+            SELECT name, invite_code
+            FROM companies
+            WHERE id = $1
+            """,
+            company_id
+        )
+
+    if not company:
+        await message.answer(
+            "Компания не найдена. Нажми «🏢 Мои компании» "
+            "и выбери компанию заново."
+        )
+        return
+
+    try:
+        invite_link = await create_start_link(
+            bot,
+            f"join_{company['invite_code']}",
+            encode=False
+        )
+
+        await message.answer(
+            "👥 <b>Приглашение для прораба</b>\n\n"
+            f"Компания: <b>{html.escape(company['name'])}</b>\n\n"
+            "Отправь прорабу эту ссылку:\n"
+            f"{invite_link}\n\n"
+            "После перехода по ссылке подключи его к нужным объектам "
+            "через «⚙️ Настроить объект».",
+            parse_mode="HTML"
+        )
+
+    except Exception:
+        logging.exception("Invite link creation failed")
+
+        await message.answer(
+            "Не удалось создать ссылку приглашения. "
+            "Проверь Deploy Logs Railway."
+        )
 
 @router.message(F.text == "⬅️ Отмена")
 async def cancel(message: Message, state: FSMContext):
