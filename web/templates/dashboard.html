@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Сводка | Контроль прораба{% endblock %}
+{% block content %}
+<div class="heading-row"><div><p class="eyebrow">{{ company.name }}</p><h1>Сводка</h1></div></div>
+<section class="metrics">
+  <div class="metric"><span>Всего объектов</span><strong>{{ summary.objects_count }}</strong></div>
+  <div class="metric"><span>Активных объектов</span><strong>{{ summary.active_count }}</strong></div>
+  <div class="metric"><span>Сумма договоров</span><strong>{{ format_money(summary.contracts) }}</strong></div>
+  <div class="metric"><span>Авансы</span><strong>{{ format_money(summary.advances) }}</strong></div>
+  <div class="metric"><span>Общие расходы</span><strong>{{ format_money(summary.expenses) }}</strong></div>
+  <div class="metric accent"><span>Остаток</span><strong>{{ format_money(summary.contracts - summary.expenses) }}</strong></div>
+</section>
+<section class="section"><div class="section-title"><h2>Объекты</h2></div>
+  {% if objects %}<div class="table-wrap"><table><thead><tr><th>Название</th><th>Статус</th><th>Договор</th><th>Аванс</th><th>Расходы</th><th>Остаток</th><th></th></tr></thead><tbody>
+  {% for item in objects %}<tr><td data-label="Название"><a class="object-link" href="/objects/{{ item.id }}">{{ item.name }}</a></td><td data-label="Статус"><span class="status">{{ item.status }}</span></td><td data-label="Договор">{{ format_money(item.contract_amount) }}</td><td data-label="Аванс">{{ format_money(item.advance_amount) }}</td><td data-label="Расходы">{{ format_money(item.expenses) }}</td><td data-label="Остаток">{{ format_money(item.contract_amount - item.expenses) }}</td><td><a class="open-link" href="/objects/{{ item.id }}">Открыть</a></td></tr>{% endfor %}
+  </tbody></table></div>{% else %}<div class="empty">У директора пока нет объектов.</div>{% endif %}
+</section>
+<section class="section"><div class="section-title"><h2>Последние расходы</h2></div>
+  {% if expenses %}<div class="table-wrap"><table><thead><tr><th>Объект</th><th>Категория</th><th>Сумма</th><th>Комментарий</th><th>Дата</th><th>Telegram ID</th></tr></thead><tbody>
+  {% for expense in expenses %}<tr><td data-label="Объект">{{ expense.object_name }}</td><td data-label="Категория">{{ expense.category }}</td><td data-label="Сумма">{{ format_money(expense.amount) }}</td><td data-label="Комментарий">{{ expense.note or "Без комментария" }}</td><td data-label="Дата">{{ expense.created_at.strftime("%d.%m.%Y %H:%M") }}</td><td data-label="Telegram ID">{{ expense.created_by or "Не указан" }}</td></tr>{% endfor %}
+  </tbody></table></div>{% else %}<div class="empty">Расходов пока нет.</div>{% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Контроль прораба{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', path='style.css') }}">
+</head>
+<body>
+  {% if authenticated %}
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/">Контроль <span>прораба</span></a>
+      <nav><a href="/">Сводка</a><form action="/logout" method="post"><button class="link-button" type="submit">Выйти</button></form></nav>
+    </div>
+  </header>
+  {% endif %}
+  <main class="page">{% block content %}{% endblock %}</main>
+</body>
+</html>
